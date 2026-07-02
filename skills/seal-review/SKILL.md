@@ -63,7 +63,7 @@ node "${CLAUDE_PLUGIN_ROOT}/skills/seal-review/scripts/seal.mjs" <command> --in 
 If `${CLAUDE_PLUGIN_ROOT}` is unset (e.g. running from a clone, not an install),
 use the `scripts/` dir next to this SKILL.md.
 
-## ⭐ `/seal` — the one command for everyone
+## ⭐ `/sealmd` — the one command for everyone
 
 Most users need one command (see `commands/sealmd.md`):
 - **`/sealmd <doc>`** → auto-detect: existing review → open it; new doc → guided
@@ -72,9 +72,9 @@ Most users need one command (see `commands/sealmd.md`):
 - **`/seal-open <doc>`** → just open an existing review, no questions.
 
 Power users can use the specific commands below (`/seal-review`, `/seal-role`) and
-the raw CLI. Everything `/seal` does is just these commands underneath.
+the raw CLI. Everything `/sealmd` does is just these commands underneath.
 
-## The `start` command (what `/seal` opens with)
+## The `start` command (what `/sealmd` opens with)
 
 When the user just wants to review a doc, run **`start`** with the path — it
 creates the sidecar if needed (owner from git), then opens the **live** review:
@@ -107,6 +107,7 @@ shareability + owner status to stderr — **act on it**:
 | `accept --in doc.md --id ID` | Apply a suggestion's proposed replacement to `doc.md` (the old→new edit), then re-render. This is how a suggestion lands in the document. |
 | `commit --in doc.md [--message M]` | Commit `doc.md` + `doc.seal.md` with `git` so collaborators (and any PR) see the review. |
 | `pr --in doc.md [--title T] [--base B]` | Open a normal **GitHub pull request** via `gh` — this is approval. Your team approves/merges/comments on it on GitHub; Seal does not track its state. |
+| `pull --in doc.md [--pr URL]` | Pull **new** comments from the GitHub PR back into the review sidecar. |
 | `render --in doc.md [--out f.html] [--summary s.json] [--open]` | (Re)generate the static page. `--open` opens it. |
 | `serve --in doc.md [--port N] [--open] [--notify-cmd CMD]` | **Live** review on `127.0.0.1` only. The page POSTs comments/suggestions and the engine writes the sidecar directly (no copy-paste). Each mutation streams as a `SEAL_EVENT` line on stdout — see the bridge below. |
 | `hash --in doc.md` | Print the bare-hex content hash. |

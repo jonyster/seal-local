@@ -12,7 +12,7 @@
 //     listbox of every taxonomy role + a "type a role" custom field (#lensForm)
 //   - summary surface: role-tailored lead, key decisions,
 //     "What this means for you" (relevant_sections), "Your call to make"
-//   - .railseg (Change Brief / Comments / Ask) with .railpane toggling
+//   - .railseg (Change Brief / Comments) with .railpane toggling
 //   - cards in the production .card / .sg suggestion style
 //   - bidirectional anchor<->comment focus via <mark class="cmt-hl" data-anchor>
 //     + client-side wrapFirst() + Google-Docs alignCards() in Full doc
@@ -30,6 +30,37 @@
 // ============================================================================
 
 import katex from './vendor/katex.mjs';
+
+// ---- render-time minifiers (zero-dep) -------------------------------------
+// The inline <style> and <script> shells are the plugin's own hand-authored
+// boilerplate, reshipped byte-identical in every render. Stripping comments +
+// collapsing whitespace trims ~15-25% off both the served payload and the
+// offline .review.html — with zero behavior change (DOM ids + JS logic are
+// untouched). Deliberately conservative: neither pass edits string contents.
+//
+// minCss: the CSS block carries no template interpolations and no `content:`
+// value contains whitespace or `/*`, so full comment-strip + whitespace-collapse
+// is safe.
+export function minCss(css) {
+  return String(css)
+    .replace(/\/\*[\s\S]*?\*\//g, '')      // /* ... */ comments
+    .replace(/\s+/g, ' ')                   // collapse all whitespace runs
+    .replace(/\s*([{}:;,>])\s*/g, '$1')     // drop whitespace around structural punctuation
+    .replace(/;}/g, '}')                    // trailing semicolons before }
+    .trim();
+}
+// minJs: string/regex-context-safe by construction — it ONLY removes lines whose
+// first non-whitespace characters are `//` (full-line comments) and collapses
+// leading indentation + blank lines. It never touches inline `//` (e.g. a URL
+// inside a string mid-line) and never rewrites token contents.
+export function minJs(js) {
+  return String(js)
+    .split('\n')
+    .filter((line) => !/^\s*\/\//.test(line))   // drop whole-line // comments
+    .map((line) => line.replace(/^\s+/, ''))    // strip leading indentation
+    .filter((line) => line.length > 0)          // drop now-blank lines
+    .join('\n');
+}
 
 export function escapeHtml(s) {
   return String(s)
@@ -348,6 +379,9 @@ function avInitials(name) { return escapeHtml(String(name || '?').split(/\s+/).m
 // ---- one comment / suggestion card -----------------------------------------
 // data-anchor + data-quote drive the client-side wrapFirst() highlight and
 // the bidirectional focus. Suggestions use the production .sg card shape.
+// Set per-render by renderReviewPage so cardActions can tell serve vs static
+// export apart (the accept/dismiss row is display:none outside serve mode).
+let RENDER_MODE = 'static';
 function cardActions(c) {
   // owner actions (shown only in serve mode via body.can-edit). Accept applies a
   // suggestion to the doc; Dismiss resolves the comment.
@@ -356,7 +390,16 @@ function cardActions(c) {
   if (c.accepted) return '<div class="cacc">✓ applied to the document</div>';
   if (c.status === 'resolved') return '';
   const accept = c.suggestion != null ? `<button class="btn primary tiny" data-accept="${escapeHtml(c.id)}">Accept</button>` : '';
-  return `<div class="cactions owneract">${accept}<button class="btn ghost tiny" data-dismiss="${escapeHtml(c.id)}">Dismiss</button></div>`;
+  const row = `<div class="cactions owneract">${accept}<button class="btn ghost tiny" data-dismiss="${escapeHtml(c.id)}">Dismiss</button></div>`;
+  // In the static export the action row is hidden (no server to save to), leaving
+  // suggestion cards with a proposal but no visible way to accept/resolve. Emit a
+  // small inline note in its place so recipients know how to act on it.
+  if (RENDER_MODE !== 'serve') {
+    const verb = c.suggestion != null ? 'accept or resolve' : 'resolve';
+    const noun = c.suggestion != null ? 'suggestion' : 'comment';
+    return `${row}<div class="static-act-note">Send this back to the document owner, who can ${verb} this ${noun}.</div>`;
+  }
+  return row;
 }
 function card(c) {
   const isSug = c.suggestion != null;
@@ -407,6 +450,7 @@ export function renderReviewPage({
   mdRaw, contentHash, wordCount, comments = [], renderedAt = '', mode = 'static', token = '', generic = false,
 }) {
   title = decodeEntities(title);   // "# &nbsp;X" → space, not a literal "&nbsp;"
+  RENDER_MODE = mode;              // let cardActions() distinguish serve vs static export
   const isGeneric = generic || !roles.length;   // auto-derived summary, not agent-tailored
   if (!roles.length) roles = [{ role: 'General', ...deriveSummary(mdRaw, wordCount) }];
 
@@ -506,17 +550,26 @@ export function renderReviewPage({
   const sugCount = suggestions.length;
   const totalCount = comms.length;
   const hasDisposed = comms.some((c) => c.status === 'resolved');
+  // Always land the reviewer on the Comments pane (composer + empty-state prompt),
+  // the most common first task; Change Brief stays available as a secondary tab.
+  const railStart = 'comments';
 
   const railEmpty = totalCount === 0
-    ? `<div class="rail-empty" id="railEmpty">No comments or suggestions yet. Add one above, or select text in the <b>Full doc</b> to pin a comment.</div>`
+    ? `<div class="rail-empty" id="railEmpty">No comments or suggestions yet. Add one above, or select any text in the document to pin a comment.</div>`
     : '';
   const unanchoredNote = unanchored.length
     ? `<div class="rolenote" style="margin-top:10px"><span>⚠ ${unanchored.length} comment(s) lost their anchor — the marked text is no longer in the document.</span></div>`
     : '';
 
   // ---- client data ----------------------------------------------------------
+  // The default role's summary is ALSO emitted as visible DOM in #sumReady, so
+  // shipping it again in SEAL.summaries doubles the largest single payload term.
+  // Omit it here; the client reads the default from the cached #sumReady node
+  // (see DEFAULT_SUMMARY_HTML + summaryFor() below).
+  const shippedSummaries = {};
+  for (const k in roleMap) if (k !== defaultSlug) shippedSummaries[k] = roleMap[k];
   const SEAL_JS_DATA = JSON.stringify({
-    summaries: roleMap, labels: roleLabels, defaultSlug, title: title || srcName, owner: owner || null,
+    summaries: shippedSummaries, labels: roleLabels, defaultSlug, title: title || srcName, owner: owner || null,
     docPath, enginePath, srcName, mode, wordCount, contentHash,
     people: Array.isArray(people) ? people : [],
     taxonomy: taxonomy.map((t) => ({ slug: t.slug, label: t.label })),
@@ -527,7 +580,7 @@ export function renderReviewPage({
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="icon" type="image/svg+xml" href="${FAVICON_HREF}">
 <title>${escapeHtml(title)} — Seal review</title>
-<style>
+<style>${minCss(`
   :root,:root[data-theme="light"]{
     color-scheme:light;
     --font-sans:'Roboto',system-ui,-apple-system,"Segoe UI","Helvetica Neue",Arial,sans-serif;
@@ -592,8 +645,6 @@ export function renderReviewPage({
   .doctitle{flex:1;font-weight:600;font-size:18px;color:var(--ink);letter-spacing:-.01em;margin-left:2px;outline:none;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .docver{flex:0 0 auto;font-size:11.5px;font-weight:600;color:var(--muted);background:var(--panel);border-radius:var(--r-sm);padding:2px 6px}
   .readprompt{display:flex;align-items:center;gap:12px;min-width:0;flex-wrap:wrap}
-  #liveTag{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font-weight:500;font-size:11px}
-  #liveTag::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--seal);box-shadow:0 0 0 3px var(--seal-soft);flex-shrink:0}
   .spacer{flex:1}
   .src{font-family:var(--font-mono);font-size:11.5px;color:var(--muted);background:var(--fill);padding:2px 8px;border-radius:var(--r-sm);text-decoration:none;border:0;cursor:pointer;line-height:1.5}
   button.src:hover,a.src:hover{color:var(--ink);background:var(--fill-strong,var(--fill))}
@@ -800,6 +851,8 @@ export function renderReviewPage({
   .railseg .cnt{font-size:10px;font-weight:600;background:var(--muted);color:var(--paper);border-radius:var(--r-sm);padding:0 6px;min-width:16px;text-align:center}
   .railseg button.on .cnt{background:var(--ink)}
   .railseg button.on .cnt.muted{background:var(--muted)}
+  .railseg .cnt.sug{background:var(--seal);color:#fff;margin-left:4px}
+  .railseg button.on .cnt.sug{background:var(--seal)}
   .railpane{display:none}
   .railpane.on{display:block}
   .brief{background:var(--paper);border:1px solid var(--card-border);border-radius:var(--r-lg);padding:16px;margin-bottom:12px;box-shadow:var(--shadow-card)}
@@ -829,13 +882,6 @@ export function renderReviewPage({
   .bchg-sev.med::before{background:var(--amber,#d9a800)}
   .brief-uptodate{font-size:12.5px;color:var(--muted);line-height:1.5}
   .brieffoot{font-size:11px;color:var(--muted);padding:0 16px 12px;text-align:center}
-  .ask{display:flex;flex-direction:column;background:var(--paper);border:1px solid var(--card-border);border-radius:var(--r-lg);min-height:300px;overflow:hidden;box-shadow:var(--shadow-card)}
-  .ask .ah{padding:16px;border-bottom:1px solid var(--line)}
-  .ask .ah .k{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-bottom:4px}
-  .ask .ah .s{font-size:11px;color:var(--muted)}
-  .askgate{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 16px;text-align:center}
-  .askgate .ag-head{font-size:14px;font-weight:600;color:var(--ink);margin-bottom:6px}
-  .askgate .ag-sub{font-size:12px;color:var(--muted);line-height:1.5;max-width:240px}
   .cmt-compose{margin-bottom:12px}
   .cmt-quote{display:flex;align-items:flex-start;gap:6px;background:var(--panel);border-left:2px solid var(--seal);padding:8px 12px;margin-bottom:8px;border-radius:var(--r-sm);font-size:12px;color:var(--ink-soft)}
   .cmt-quote[hidden]{display:none}
@@ -934,6 +980,10 @@ export function renderReviewPage({
   body.can-edit .owneract{display:inline-flex}
   .cactions{gap:6px;margin-top:9px}
   body.can-edit .cactions{display:flex}
+  /* static export: shown in place of the hidden accept/dismiss row */
+  .static-act-note{margin-top:9px;font-size:11.5px;color:var(--muted);line-height:1.4}
+  .static-act-note code{font-size:11px;background:var(--fill);border:1px solid var(--line);border-radius:4px;padding:0 4px}
+  body.can-edit .static-act-note{display:none}
   .cacc{font-size:11px;color:var(--ins);margin-top:8px;font-weight:600}
   .sc-email{width:100%;border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit;font-size:13px;outline:none;color:var(--ink);background:var(--input-fill);margin-bottom:7px}
   .sc-email:focus{border-color:var(--seal);box-shadow:0 0 0 2px var(--seal-soft)}
@@ -1003,7 +1053,7 @@ export function renderReviewPage({
     .readprompt{flex-basis:100%;order:5;gap:10px}
     .canvas-area{padding:16px 8px 150px;gap:16px}
   }
-</style></head>
+`)}</style></head>
 <body class="mode-view view-ide${hasDisposed ? ' cf-open' : ''}">
 <div class="chrome" id="chrome">
   <header class="top">
@@ -1014,7 +1064,6 @@ export function renderReviewPage({
         <span class="docver" id="sealHandle" title="Document version">${verChip}</span>
       </div>
       <div class="readprompt">
-        <span id="liveTag" title="Sealed by content hash">sealed wording</span>
       </div>
       <span class="spacer"></span>
       ${(!gitRemote && canCommit) ? `<button class="ghost" id="needRemote" title="This repo has no remote — add one (or paste a repo) to share">↗ Add a repo to share</button>` : ''}
@@ -1041,7 +1090,7 @@ export function renderReviewPage({
       <button data-view="summary" class="on">Summary</button>
       <button data-view="full">Full doc</button>
     </div>
-    <span class="mb-desc" id="modeBannerDesc">— read-only review.</span>
+    <span class="mb-desc" id="modeBannerDesc">${mode === 'serve' ? '— live review · edits save to the sidecar.' : '— read-only export.'}</span>
   </div>
 </div>
 
@@ -1054,26 +1103,25 @@ export function renderReviewPage({
     </div>
     <aside class="rail">
       <div class="railseg" id="railSeg">
-        <button data-pane="brief" class="on">Change Brief</button>
-        <button data-pane="comments">Comments <span class="cnt muted" id="cmtCnt"${totalCount ? '' : ' style="display:none"'}>${totalCount}</span></button>
-        <button data-pane="ask">Ask</button>
+        <button data-pane="brief"${railStart === 'brief' ? ' class="on"' : ''}>Change Brief</button>
+        <button data-pane="comments"${railStart === 'comments' ? ' class="on"' : ''}>Comments <span class="cnt muted" id="cmtCnt"${cmtCount ? '' : ' style="display:none"'}>${cmtCount}</span><span class="cnt sug" id="sugCnt"${sugCount ? '' : ' style="display:none"'}>${sugCount} sug</span></button>
       </div>
 
-      <div class="railpane on" id="paneBrief">
+      <div class="railpane${railStart === 'brief' ? ' on' : ''}" id="paneBrief">
         <div class="brief" id="brief">
           <div class="bh"><div class="k">Change Brief</div>
-            <div class="t">${chg.length ? `${chg.length} change${chg.length === 1 ? '' : 's'} since this brief` : 'What changed since this brief'}</div></div>
+            <div class="t">${chg.length ? `${chg.length} change${chg.length === 1 ? '' : 's'} since this brief` : (changes && changes.hasBaseline ? 'What changed since this brief' : 'Change tracking not started yet')}</div></div>
           <div class="bbody">${briefBody}</div>
         </div>
         <div class="brieffoot">Edits since the <b>${escapeHtml(defaultLabel)}</b> brief was written · ranked by impact.</div>
       </div>
 
-      <div class="railpane" id="paneComments">
+      <div class="railpane${railStart === 'comments' ? ' on' : ''}" id="paneComments">
         <div class="cmt-compose">
           <div class="cmt-quote" id="cmtQuote" hidden><span class="cq-text" id="cmtQuoteText"></span>
             <button class="cq-x" id="cmtQuoteClear" type="button" aria-label="Remove pin">&times;</button></div>
           <textarea id="cmtInput" placeholder="Add a comment on this document… (type @ to tag)" rows="2"></textarea>
-          <div class="cmt-summary-hint" id="cmtSummaryHint">Commenting on the whole document. To pin a comment to a specific passage, <button type="button" class="linkbtn" id="cmtToFull">open the Full doc</button> and select the text.</div>
+          <div class="cmt-summary-hint" id="cmtSummaryHint">Commenting on the whole document. To pin a comment to a specific passage, <button type="button" class="linkbtn" id="cmtToFull">select any text</button> in the document.</div>
           <input id="cmtAuthor" placeholder="Your name">
           <div class="cmt-compose-row">
             <span class="spacer"></span>
@@ -1086,14 +1134,6 @@ export function renderReviewPage({
         <div id="suggBox">${suggestionsHtml}</div>
         <div class="cards" id="cards">${cardsHtml}</div>
         <div id="railExtra">${unanchoredNote}${railEmpty}</div>
-      </div>
-
-      <div class="railpane" id="paneAsk">
-        <div class="ask"><div class="ah"><div class="k">Ask</div><div class="s">Grounded in this document.</div></div>
-          <div class="askgate" id="askGate">
-            <div class="ag-head">Ask is a hosted feature</div>
-            <div class="ag-sub">Grounded Q&amp;A runs on sealmd.net. This offline render is read-only.</div>
-          </div></div>
       </div>
     </aside>
   </div>
@@ -1125,8 +1165,14 @@ export function renderReviewPage({
   </div>
 </div>
 
-<script>
+<script>${minJs(`
 const SEAL = ${SEAL_JS_DATA};
+// The default role's summary is shipped ONCE, as the initial #sumReady DOM (not
+// re-inlined in SEAL.summaries). Cache it now so a role-switch back to the default
+// can restore it. summaryFor(slug) is the single lookup both paths go through.
+var DEFAULT_SUMMARY_HTML=(function(){var d=document.getElementById('sumReady');return d?d.innerHTML:'';})();
+function summaryFor(slug){return slug===SEAL.defaultSlug?DEFAULT_SUMMARY_HTML:(SEAL.summaries[slug]||'');}
+function hasSummary(slug){return slug===SEAL.defaultSlug||!!SEAL.summaries[slug];}
 // SECURITY: attach the per-session token to every same-origin /api/* call so the
 // server can reject anything that didn't originate from this page (CSRF defense).
 if(SEAL.token){const _f=window.fetch;window.fetch=(u,o)=>{o=o||{};if(typeof u==='string'&&u.startsWith('/api/')){o.headers={...(o.headers||{}),'x-seal-token':SEAL.token};}return _f(u,o);};}
@@ -1154,7 +1200,7 @@ function setView(v){
   // summary header, hidden in full view, so this covers the common path.
 }
 document.getElementById('viewSeg').addEventListener('click',e=>{const b=e.target.closest('button');if(b)setView(b.dataset.view);});
-{const tf=document.getElementById('cmtToFull');if(tf)tf.onclick=()=>setView('full');}
+{const tf=document.getElementById('cmtToFull');if(tf)tf.onclick=()=>{setView('full');if(page&&page.scrollIntoView)page.scrollIntoView({behavior:'smooth',block:'start'});};}
 
 // ===== IDE 3-panel: panel toggles, maximize (URL-synced), drag-resize — all persisted =====
 (function(){
@@ -1250,8 +1296,10 @@ if(cFilter){cFilter.addEventListener('click',e=>{const b=e.target.closest('butto
 // ---- role switcher (inline .rolepick dropdown) ----
 function slugifyRole(s){return String(s==null?'':s).toLowerCase().trim().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'').slice(0,64);}
 function nearestRole(input){
-  const want=slugifyRole(input); const keys=Object.keys(SEAL.summaries);
-  if(SEAL.summaries[want]) return {hit:want,exact:true};
+  // The default slug isn't in SEAL.summaries anymore (its body lives in the DOM),
+  // so fold it back into the candidate set here for matching + fallback.
+  const want=slugifyRole(input); const keys=[SEAL.defaultSlug].concat(Object.keys(SEAL.summaries).filter(k=>k!==SEAL.defaultSlug));
+  if(hasSummary(want)) return {hit:want,exact:true};
   let best=null,score=0;
   for(const k of keys){const a=k.split('_'),b=want.split('_');const ov=a.filter(x=>b.includes(x)).length;if(ov>score){score=ov;best=k;}}
   return {hit:best||keys[0],exact:false};
@@ -1275,7 +1323,7 @@ function escapeText(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;
 function escapeAttr(s){return escapeText(s).replace(/"/g,'&quot;');}
 function applyRole(slug){
   const {pick}=clearAfterPicker();if(!pick)return;
-  const wrap=document.createElement('div');wrap.id='sumReady';wrap.innerHTML=SEAL.summaries[slug]||'';
+  const wrap=document.createElement('div');wrap.id='sumReady';wrap.innerHTML=summaryFor(slug);
   pick.parentNode.appendChild(wrap);
   setActiveRole(slug,labelFor(slug));
   try{sessionStorage.setItem('seal-role',slug)}catch(e){}
@@ -1291,7 +1339,7 @@ function showPasteCommand(label,near){
     '<code class="pastecmd">'+escapeText(cmd)+'</code>'+
     '<button class="btn ghost tiny copycmd" data-copycmd="'+escapeAttr(cmd)+'">Copy</button>';
   pick.after(note);
-  const wrap=document.createElement('div');wrap.id='sumReady';wrap.innerHTML=SEAL.summaries[near]||'';
+  const wrap=document.createElement('div');wrap.id='sumReady';wrap.innerHTML=summaryFor(near);
   pick.parentNode.appendChild(wrap);
   setActiveRole(near,label);
 }
@@ -1317,7 +1365,7 @@ document.getElementById('docSummary').addEventListener('click',e=>{
   const opt=e.target.closest('.rp-opt');
   if(opt){closeRolePick();
     const slug=opt.dataset.role, label=opt.textContent.trim();
-    if(SEAL.summaries[slug]) applyRole(slug);   // pre-generated -> instant
+    if(hasSummary(slug)) applyRole(slug);       // pre-generated -> instant
     else gotoRole(label);                        // taxonomy role -> nearest baked + paste cmd
     return;}
 });
@@ -1418,6 +1466,8 @@ async function liveRefresh(){
     repl('cards');repl('suggBox');repl('railExtra');repl('page');
     const nc=doc.getElementById('cmtCnt'),cc=document.getElementById('cmtCnt');
     if(nc&&cc){cc.textContent=nc.textContent;cc.style.display=(nc.textContent&&nc.textContent!=='0')?'':'none';}
+    const ns=doc.getElementById('sugCnt'),cs=document.getElementById('sugCnt');
+    if(ns&&cs){cs.textContent=ns.textContent;cs.style.display=ns.style.display;}
     try{setPane('comments');}catch(_){}
     highlightAnchors();scheduleAlign();markReferencedBlocks();
   }catch(e){window.__sealReloading=true;location.reload();}
@@ -1532,28 +1582,34 @@ const selbtn=document.getElementById('selbtn'),sc=document.getElementById('selCo
   scQuote=document.getElementById('scQuote'),scInput=document.getElementById('scInput'),
   scSuggest=document.getElementById('scSuggest'),scOut=document.getElementById('scOut'),
   scPost=document.getElementById('scPost');
-let curQuote='',curMode='comment',cAuthor='';
+let curQuote='',curMode='comment',cAuthor='',lastSelRect=null;
 try{cAuthor=localStorage.getItem('seal-author')||''}catch(e){}
 const isServe=SEAL.mode==='serve';
-scPost.textContent=isServe?'Save':'Copy for agent';
+scPost.textContent=isServe?'Save':'Copy comment to send back';
 function shq(s){return '"'+String(s).replace(/"/g,'\\\\"')+'"';}
 function inDoc(node){return page&&page.contains(node);}
 document.addEventListener('mouseup',e=>{
   if(sc&&!sc.hidden)return;
-  if(!body.classList.contains('view-full')){selbtn.style.display='none';return;}
+  if(!(body.classList.contains('view-full')||body.classList.contains('view-ide'))){selbtn.style.display='none';return;}
   const s=window.getSelection();const t=s&&s.toString().trim();
   if(t&&t.length>1&&s.anchorNode&&inDoc(s.anchorNode)){
     const r=s.getRangeAt(0).getBoundingClientRect();
-    selbtn.style.display='flex';selbtn.style.left=(window.scrollX+r.left)+'px';selbtn.style.top=(window.scrollY+r.bottom+6)+'px';curQuote=t;
+    selbtn.style.display='flex';selbtn.style.left=(window.scrollX+r.left)+'px';selbtn.style.top=(window.scrollY+r.bottom+6)+'px';curQuote=t;lastSelRect=r;
   }else selbtn.style.display='none';
 });
-function placeCompose(){const m=Math.max(12,Math.min(window.innerWidth-312,window.innerWidth/2-150));sc.style.left=m+'px';sc.style.top=Math.min(window.innerHeight-260,120)+'px';}
+function placeCompose(){
+  if(lastSelRect){
+    const l=Math.max(12,Math.min(window.innerWidth-312,lastSelRect.left));
+    sc.style.left=l+'px';sc.style.top=Math.min(lastSelRect.bottom+8,window.innerHeight-260)+'px';return;
+  }
+  const m=Math.max(12,Math.min(window.innerWidth-312,window.innerWidth/2-150));sc.style.left=m+'px';sc.style.top=Math.min(window.innerHeight-260,120)+'px';
+}
 function openComp(mode){
   curMode=mode;selbtn.style.display='none';sc.hidden=false;placeCompose();
   scQuote.textContent=curQuote||'(no text selected — document-level)';
   scSuggest.style.display=mode==='suggest'?'block':'none';
   document.querySelectorAll('#scModeTabs button').forEach(b=>b.classList.toggle('on',b.dataset.mode===mode));
-  scPost.textContent=isServe?'Save':'Copy for agent';scOut.style.display='none';scInput.focus();
+  scPost.textContent=isServe?'Save':'Copy comment to send back';scOut.style.display='none';scInput.focus();
   if(mode==='suggest'&&!scSuggest.value)scSuggest.value=curQuote;
 }
 selbtn.addEventListener('click',e=>{const b=e.target.closest('button');if(b)openComp(b.dataset.act);});
@@ -1590,7 +1646,7 @@ scPost.onclick=async()=>{
     return;
   }
   const txt=buildAgent();
-  try{await navigator.clipboard.writeText(txt);toast('Copied — paste into your AI console');}
+  try{await navigator.clipboard.writeText(txt);toast('Copied — send this back to the document owner');}
   catch(e){scOut.textContent=txt;scOut.style.display='block';toast('Copy failed — select below');}
 };
 
@@ -1600,7 +1656,7 @@ const cmtInput=document.getElementById('cmtInput'),cmtAuthor=document.getElement
 try{if(cmtAuthor)cmtAuthor.value=localStorage.getItem('seal-author')||''}catch(e){}
 if(cmtCancel)cmtCancel.onclick=()=>{cmtInput.value='';if(cmtOut)cmtOut.style.display='none';};
 if(cmtPost){
-  cmtPost.textContent=isServe?'Save':'Copy for agent';
+  cmtPost.textContent=isServe?'Save':'Copy comment to send back';
   cmtPost.onclick=async()=>{
     const who=(cmtAuthor&&cmtAuthor.value.trim())||'me';
     try{localStorage.setItem('seal-author',who)}catch(e){}
@@ -1616,7 +1672,7 @@ if(cmtPost){
       return;
     }
     const txt='seal-review: comment — "'+bodyTxt+'" (by '+who+')';
-    try{await navigator.clipboard.writeText(txt);toast('Copied — paste into your AI console');}
+    try{await navigator.clipboard.writeText(txt);toast('Copied — send this back to the document owner');}
     catch(e){cmtOut.textContent=txt;cmtOut.style.display='block';toast('Copy failed — select below');}
   };
 }
@@ -1699,6 +1755,13 @@ function renderShare(){
         '<button class="btn primary tiny" id="bundleGo">⬇ Download bundle (.zip)</button>'+
         '<button class="btn ghost tiny" id="copyMsg">Copy message</button></div></div>';
   }else{
+    // Pure-reader (no terminal) return path: gather every comment on the page and
+    // let a non-technical approver copy them or open a pre-filled email to the owner.
+    var ownerLbl2=SEAL.owner?escapeText(SEAL.owner):'the document owner';
+    html+='<div class="opt"><b>💬 Send your feedback back</b><p>Copy every comment on this page, or open a pre-filled email to '+ownerLbl2+' — no terminal needed.</p>'+
+      '<div class="sharebtns">'+
+        '<button class="btn primary tiny" id="copyAllCmts">Copy all my comments</button>'+
+        '<button class="btn ghost tiny" id="emailCmts">Email to owner</button></div></div>';
     html+='<div class="opt"><b>📄 Self-contained file</b><p>This page is already the file — send it yourself. Run <code>seal serve</code> for a live link where reviewers comment.</p></div>';
   }
   if(!isServe)html+='<div class="opt"><b>🔗 Live + writable</b><p>Run <code>seal serve</code> for a local link where reviewers comment.</p></div>';
@@ -1740,6 +1803,47 @@ function renderShare(){
     const a=document.createElement('a');a.href='/api/bundle.zip';a.download='';
     document.body.appendChild(a);a.click();a.remove();
     toast('Downloading the bundle…');
+  };
+  // ---- static return path: gather all comments on the page → copy / mailto ----
+  // Reads them straight from the rendered cards so no extra data is inlined.
+  function collectComments(){
+    const out=[];
+    document.querySelectorAll('.card[data-cmt-id]').forEach(function(card){
+      const who=(card.querySelector('.who-name')||{}).textContent||'me';
+      const q=(card.querySelector('.quoted, .sg-q')||{}).textContent||'';
+      const isSug=card.classList.contains('sg');
+      let line;
+      if(isSug){
+        const prop=(card.querySelector('.sg-prop')||{}).textContent||'';
+        const note=(card.querySelector('.sg-disp')||{}).textContent||'';
+        line='['+who+'] suggestion'+(q?' '+q.trim():'')+': '+prop.replace(/^→/,'').trim()+(note?' — '+note.trim():'');
+      }else{
+        const body=(card.querySelector('.ctext')||{}).textContent||'';
+        line='['+who+'] comment'+(q?' '+q.trim():'')+': '+body.trim();
+      }
+      out.push(line);
+    });
+    return out;
+  }
+  function feedbackText(){
+    const T=SEAL.title||SEAL.srcName||'this document';
+    const lines=collectComments();
+    if(!lines.length)return 'I reviewed "'+T+'" — no comments to send back.';
+    return 'My review comments on "'+T+'":\\n\\n'+lines.map(function(l,i){return (i+1)+'. '+l;}).join('\\n');
+  }
+  const copyAll=document.getElementById('copyAllCmts');
+  if(copyAll)copyAll.onclick=function(){
+    const txt=feedbackText();
+    const done=function(){copyAll.textContent='Copied ✓';setTimeout(function(){copyAll.textContent='Copy all my comments';},1400);toast('Comments copied — paste them wherever you send feedback');};
+    if(navigator.clipboard){navigator.clipboard.writeText(txt).then(done).catch(function(){const t=document.createElement('textarea');t.value=txt;document.body.appendChild(t);t.select();document.execCommand('copy');t.remove();done();});}
+    else{const t=document.createElement('textarea');t.value=txt;document.body.appendChild(t);t.select();document.execCommand('copy');t.remove();done();}
+  };
+  const emailBtn=document.getElementById('emailCmts');
+  if(emailBtn)emailBtn.onclick=function(){
+    const T=SEAL.title||SEAL.srcName||'this document';
+    // mailto: only — no recipient hard-coded (owner may not have a known address).
+    const href='mailto:?subject='+encodeURIComponent('Review feedback: '+T)+'&body='+encodeURIComponent(feedbackText());
+    window.location.href=href;
   };
 }
 document.getElementById('shareBtn').onclick=()=>{renderShare();shareDlg.hidden=false;};
@@ -1813,9 +1917,9 @@ try{
   const v=sessionStorage.getItem('seal-view');if(v)setView(v);
   const pn=sessionStorage.getItem('seal-pane');if(pn){setPane(pn);sessionStorage.removeItem('seal-pane');}
   const rr=sessionStorage.getItem('seal-role');
-  if(rr&&SEAL.summaries[rr])applyRole(rr);
+  if(rr&&hasSummary(rr))applyRole(rr);
   const scp=sessionStorage.getItem('seal-scroll');if(scp!==null){window.scrollTo(0,+scp);sessionStorage.removeItem('seal-scroll');}
 }catch(e){}
-</script>
+`)}</script>
 </body></html>`;
 }

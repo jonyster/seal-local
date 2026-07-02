@@ -33,8 +33,10 @@ path where this repo is checked out.)
 | `status --in doc.md [--json]` | Comments, suggestions, resolve state, anchor health. |
 | `comment --in doc.md --body B [--anchor "exact span"] [--suggest "replacement"] [--mention a,b]` | File a comment/suggestion; `@name` in the body tags people. |
 | `accept --in doc.md --id ID` | **Apply a suggestion to `doc.md`** and resolve it. |
-| `dismiss --in doc.md --id ID` | Resolve/close a comment. |
+| `resolve --in doc.md --id ID` | Resolve/close a comment (`dismiss` is an alias). |
+| `reopen --in doc.md --id ID` | Reopen a resolved comment. |
 | `reply --in doc.md --id ID --body B` | Reply in a thread. |
+| `commit --in doc.md [--message M] [--push]` | Stage doc + sidecar (+ summaries) in one commit; `--push` pushes. |
 | `pr --in doc.md` | Open a GitHub PR for the doc (approval happens there via `gh`). |
 | `summary --in doc.md --role "Label" --file s.json` | Write a role-tailored summary (see live loop). |
 | `render --in doc.md [--open]` | (Re)generate the static review page. |

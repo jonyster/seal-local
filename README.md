@@ -49,34 +49,48 @@ Anyone whose **agent produces docs that other people need to review** — you ru
 ## The model
 
 ```
-spec.md            the document under review                              ← committed
-spec.seal.md       the sidecar: comments, suggestions, state             ← committed
-spec.review.html   a self-contained review page                          ← generated, gitignored
+doc.md            the document under review                              ← committed
+doc.seal.md       the sidecar: comments, suggestions, state             ← committed
+doc.review.html   a self-contained review page                          ← generated, gitignored
 ```
 
-`spec.seal.md` is human-readable Markdown whose records are structured JSON blocks — readable in any editor, diffable in any PR, parseable by the tool.
+`doc.seal.md` is human-readable Markdown whose records are structured JSON blocks — readable in any editor, diffable in any PR, parseable by the tool.
 
 ---
 
 ## Quick start
 
-In **Claude Code** (or Cursor / Codex / Copilot), just say:
+In **Claude Code** (or Cursor / Codex / Copilot), first time? **Install below and
+restart Claude Code first** — the `/sealmd` command only loads after a restart.
+Once installed (see [Install](#install) below), just say:
 
 ```
-/sealmd spec.md
+/sealmd doc.md
 ```
 
 `/sealmd` is the only command most people need. **New doc** → it asks the owner,
 your role, and how to share, then opens the live review. **Existing doc** → it
 just opens it. (`/seal-new` and `/seal-open` are the explicit versions.)
 
-In the page → pick a **role** for a tailored summary → select text to **Comment / Suggest** → **Accept** a suggestion (it rewrites `spec.md`). When the doc's ready, open a GitHub PR (`seal pr`) and your team signs off there.
+In the page → pick a **role** for a tailored summary → select text to **Comment / Suggest** → **Accept** a suggestion (it rewrites `doc.md`). When the doc's ready, open a GitHub PR (`seal pr`) and your team signs off there.
 
 #### Install
-```
-/plugin marketplace add jonyster/sealmd
-/plugin install sealmd@sealmd
-```
+
+1. **Add the marketplace** — `jonyster/sealmd` is the GitHub repo to add:
+   ```
+   /plugin marketplace add jonyster/sealmd
+   ```
+2. **Install the plugin** — `sealmd` is the marketplace name to install from:
+   ```
+   /plugin install sealmd@sealmd    # sealmd@sealmd = plugin-name@marketplace-name (both named sealmd)
+   ```
+3. **⚠️ Restart Claude Code** — this step is not optional. The `/sealmd` command
+   only loads after a restart; run it before restarting and you'll get an
+   `unknown command` error.
+
+> **Troubleshooting — `/sealmd` says unknown command?** You almost certainly
+> skipped the restart. Fully quit and reopen Claude Code, then try again.
+
 **Update to the latest** (restart alone won't fetch new versions — refresh the marketplace cache first):
 ```
 /plugin marketplace update sealmd
@@ -89,9 +103,9 @@ In the page → pick a **role** for a tailored summary → select text to **Comm
 
 ```bash
 ENG="node /path/to/sealmd/skills/seal-review/scripts/seal.mjs"
-$ENG start   spec.md                             # init-if-needed + open live review
-$ENG comment --in spec.md --body "tighten scope" --anchor "exact span" --mention alice
-$ENG pr      --in spec.md                         # open a GitHub PR for sign-off (via gh)
+$ENG start   doc.md                             # init-if-needed + open live review
+$ENG comment --in doc.md --body "tighten scope" --anchor "exact span" --mention alice
+$ENG pr      --in doc.md                         # open a GitHub PR for sign-off (via gh)
 ```
 </details>
 
@@ -119,7 +133,7 @@ flowchart TD
     H["🧑 Reviewer · browser"]
     S["⚙️ sealmd serve · 127.0.0.1 (loopback)"]
     A["🤖 AI agent"]
-    F["📄 spec.md + spec.seal.md"]
+    F["📄 doc.md + doc.seal.md"]
     G["🔀 git / PR"]
     X["📣 GitHub · Slack · Email"]
 
@@ -140,7 +154,7 @@ The review server binds `127.0.0.1` and token-authenticates every action. The pa
 |---|---|
 | **Role-tailored summaries** | Pick or type a role; your agent writes the digest for it. A generic summary renders with no agent. |
 | **Anchored comments** | Select text → comment. Click a highlight → jump to its comment, and back. |
-| **Suggestions** | Propose `old → new`; **Accept** applies it straight to `spec.md`. |
+| **Suggestions** | Propose `old → new`; **Accept** applies it straight to `doc.md`. |
 | **Resolve / reopen** | Mark a comment thread resolved, or reopen it. |
 | **Sign-off via PR** | When the doc's ready, open a GitHub PR (`seal pr`, via local `gh`); your team approves/merges it on GitHub. |
 | **@mentions** | Tag people (auto-scraped from the doc); notify via git, Slack, Teams, email. |
@@ -151,11 +165,11 @@ The review server binds `127.0.0.1` and token-authenticates every action. The pa
 
 ## What it does — and doesn't
 
-**Does** — anchored comments and suggestions on the live text, **Accept** that rewrites `spec.md`, resolve/reopen threads, role-tailored summaries, and a self-contained offline review **file** that makes no network calls of its own.
+**Does** — anchored comments and suggestions on the live text, **Accept** that rewrites `doc.md`, resolve/reopen threads, role-tailored summaries, and a self-contained offline review **file** that makes no network calls of its own.
 
 **Doesn't** — verify identity (authors are self-asserted), make the sidecar immutable (it's editable text — `git diff` is the backstop), track its own approval state (sign-off is your GitHub PR), or guarantee notification delivery. Cryptographic identity and an in-app, identity-verified approval workflow are the hosted `seal publish` boundary.
 
-> Two honest caveats: (1) the offline guarantee is about the generated `spec.review.html` **file** — while `seal serve` runs it is a local web server (loopback-bound and token-authenticated, but a server); (2) "no network calls" means none of its own — external images or links you put in the doc still load on open.
+> Two honest caveats: (1) the offline guarantee is about the generated `doc.review.html` **file** — while `seal serve` runs it is a local web server (loopback-bound and token-authenticated, but a server); (2) "no network calls" means none of its own — external images or links you put in the doc still load on open.
 
 ---
 

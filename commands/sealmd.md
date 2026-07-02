@@ -1,5 +1,5 @@
 ---
-description: The one command for local document review. `seal new <doc>` guides owner → your role → opens it. `seal open <doc>` opens an existing review. No sub-command = auto-detect.
+description: The one command for local document review. `/sealmd new <doc>` guides owner → your role → opens it. `/sealmd open <doc>` opens an existing review. No sub-command = auto-detect.
 ---
 
 You are running the **sealmd** review flow. `$ARGUMENTS` may contain a doc path.
@@ -57,7 +57,7 @@ Only after they pick, call it `DOC`. Existing = `<DOC>.seal.md` exists
 
 Run `seal start DOC` as a **background task**. Give the user the
 `http://127.0.0.1:…` URL. Done — no questions. (If there's no sidecar yet, say so
-and offer `/seal new DOC`.)
+and offer `/sealmd new DOC`.)
 
 ## `new` — set up a review (ask one at a time)
 
@@ -79,9 +79,13 @@ and offer `/seal new DOC`.)
 5. **Set up + start:**
    ```bash
    seal init   --in DOC --owner "<owner>"
+   seal blocks --in DOC                                            # heading → blk-N jump targets
    seal summary --in DOC --role "<their role>" --file <tmp.json>   # generate their tailored view
    seal start  DOC                                                 # opens the LIVE review (background)
    ```
+   Build `<tmp.json>` and set `"src":"blk-N"` on each `key_decision` /
+   `relevant_section` (from `seal blocks`) so summary points link into the Full
+   doc. See `/seal-role` for the full schema.
    **In a git repo, COMMIT the review so it's shareable — don't just remind.** Run
    **`seal commit DOC --push`** (one call: stages the doc + review file +
    summaries, commits, pushes; never touches the gitignored derived/secret files).
@@ -105,9 +109,9 @@ pr`** — approval happens there, on GitHub.
   `summary_request` — generate it (`seal summary …`) or run `seal pending --in DOC`
   to drain any you missed. The page also gives them a **Copy `/seal-role`** button.
 - Advanced (power users): `/seal-review`, `/seal-role`, and the CLI directly —
-  `status`, `comment`, `accept`, `dismiss`, `share`, `pr`.
+  `status`, `comment`, `accept`, `dismiss`, `commit --push`, `pr`.
 
-That's it: **`/seal` is the only command most users need.**
+That's it: **`/sealmd` is the only command most users need.**
 
 **Updating the plugin:** if the user asks how to update (or hits a bug fixed
 upstream), tell them a plain app restart does **not** fetch new versions — they
