@@ -189,13 +189,14 @@ function mdBlockHtml(md) {
     if (isBlank(line)) { i++; continue; }
     const fence = line.match(/^(\s*)(`{3,}|~{3,})(.*)$/);
     if (fence) {
-      const marker = fence[2][0]; const fenceLen = fence[2].length; const lang = fence[3].trim();
+      const marker = fence[2][0]; const fenceLen = fence[2].length; const lang = fence[3].trim().split(/\s+/)[0];
       const code = []; i++;
       while (i < lines.length) {
         const close = lines[i].match(/^(\s*)(`{3,}|~{3,})\s*$/);
         if (close && close[2][0] === marker && close[2].length >= fenceLen) { i++; break; }
         code.push(lines[i]); i++;
       }
+      if (/^mermaid$/i.test(lang)) { html.push(`<pre class="mermaid">${escapeHtml(code.join('\n'))}</pre>`); continue; }
       if (/^(math|latex|tex)$/i.test(lang)) { html.push(renderMath(code.join('\n').trim(), true)); continue; }
       const cls = lang ? ` class="language-${escapeHtml(lang)}"` : '';
       html.push(`<pre><code${cls}>${escapeHtml(code.join('\n'))}</code></pre>`); continue;
@@ -763,6 +764,31 @@ export function renderReviewPage({
   .page code{font-size:13px;background:var(--panel);padding:1px 5px;border-radius:var(--r-sm);color:var(--seal-ink)}
   .page pre{background:var(--panel);color:var(--ink-soft);border-radius:var(--r-md);padding:16px 18px;overflow-x:auto;font-size:13px;border:1px solid var(--line)}
   .page pre code{background:transparent;color:inherit;padding:0}
+  /* mermaid: pre-render, reserve space + show the styled source box (from .page pre);
+     post-render (mermaid sets data-processed), drop the box and center the SVG, which
+     keeps its intrinsic width so a wide diagram scrolls (overflow-x:auto) instead of
+     shrinking illegibly to fit .page */
+  pre.mermaid:not([data-processed]){min-height:120px}
+  /* While loading (import + run pending) hide the raw source so the reviewer sees a
+     clean placeholder box, not a flash of 'graph TD; A-->B' that then swaps to an SVG. */
+  pre.mermaid:not([data-processed]):not(.mermaid-fallback){color:transparent;position:relative;
+    background-image:linear-gradient(100deg,transparent 30%,var(--panel) 50%,transparent 70%);
+    background-size:200% 100%;animation:mermShimmer 1.4s linear infinite}
+  /* A 'Loading diagram…' label so a slow CDN import reads as pending, not dead/broken
+     (mirrors the .mermaid-fallback::before pattern). Cleared once processed/fallback. */
+  pre.mermaid:not([data-processed]):not(.mermaid-fallback)::before{content:"Loading diagram…";
+    display:block;font-family:var(--font-sans);font-size:11px;color:var(--muted)}
+  @keyframes mermShimmer{from{background-position:200% 0}to{background-position:-200% 0}}
+  /* Genuine failure (CDN blocked/offline or an unparseable diagram) re-reveals the
+     readable source and labels it as a diagram — matching the img-blocked chip pattern. */
+  pre.mermaid.mermaid-fallback{color:var(--ink-soft)}
+  pre.mermaid.mermaid-fallback::before{content:"Diagram source (preview unavailable)";display:block;
+    font-family:var(--font-sans);font-size:11px;color:var(--muted);margin-bottom:8px}
+  pre.mermaid[data-processed]{background:transparent;border:0;padding:0;overflow-x:auto;max-width:100%;text-align:center}
+  /* Let the SVG keep its intrinsic width so a diagram wider than the doc column
+     overflows and the container's overflow-x:auto engages (legible + scrollable)
+     rather than being clamped to 100% and shrunk unreadably small. */
+  pre.mermaid[data-processed] svg{max-width:none;height:auto}
   /* in-doc anchor highlight */
   mark.cmt-hl{background:var(--amber-soft,#fdf0d0);border-bottom:2px solid #e7b54d;border-radius:2px;padding:0 1px;cursor:pointer;color:inherit;transition:background var(--t-fast,.15s) ease}
   mark.cmt-hl:hover,mark.cmt-hl.active{background:#f7d98a}
@@ -1053,7 +1079,11 @@ export function renderReviewPage({
     .readprompt{flex-basis:100%;order:5;gap:10px}
     .canvas-area{padding:16px 8px 150px;gap:16px}
   }
-`)}</style></head>
+`)}</style>
+<!-- With scripts disabled (hardened/sandboxed reader) nothing ever adds .mermaid-fallback,
+     so the transparent-source rule above would leave a permanently blank box. Keep the
+     diagram source legible when JS never runs. -->
+<noscript><style>pre.mermaid{color:var(--ink-soft)!important}</style></noscript></head>
 <body class="mode-view view-ide${hasDisposed ? ' cf-open' : ''}">
 <div class="chrome" id="chrome">
   <header class="top">
@@ -1921,5 +1951,90 @@ try{
   const scp=sessionStorage.getItem('seal-scroll');if(scp!==null){window.scrollTo(0,+scp);sessionStorage.removeItem('seal-scroll');}
 }catch(e){}
 `)}</script>
+<script type="module">
+// Mermaid rendering. This exported .review.html is a file others open and is advertised
+// as offline ("this file makes no network calls"), so the STATIC export makes NO third-
+// party request: a jsdelivr import() from a shared file would both break that promise and,
+// because agent output is untrusted and mermaid v11's ~2.7 MB chunk graph can't be
+// integrity-verified through a dynamic import(), run unauditable third-party bytes in the
+// same document as the rendered untrusted doc. So static export leaves every diagram in the
+// labelled source-box fallback (the documented offline degrade). Only SERVE mode — the
+// owner's own live local session, where the page already declares a local origin — loads
+// mermaid, pinned to an exact patch (no floating major) with securityLevel:'strict'
+// (htmlLabels off, click/script disabled, SVG through mermaid's DOMPurify). No npm dep.
+// PARITY: this mermaid boot block is dual-implemented byte-for-byte in the hosted shell
+// (packages/core/review-page.mjs). renderMermaid + the theme observer + the #page
+// childList observer must stay textually identical across both; the ONLY intentional
+// differences are the import URL (pinned jsdelivr here vs self-hosted /vendor in hosted)
+// and this SERVE gate + the static-export else branch. Any edit here must be mirrored
+// there. renderMermaid re-queries pre.mermaid live on each run (not a boot-time NodeList)
+// so it re-renders after liveRefresh() swaps #page innerHTML (SERVE mode only).
+const SERVE=${mode === 'serve' ? 'true' : 'false'};
+try{
+  const nodes=document.querySelectorAll('pre.mermaid');
+  if(SERVE && nodes.length){
+    const m=(await import('https://cdn.jsdelivr.net/npm/mermaid@11.6.0/dist/mermaid.esm.min.mjs')).default;
+    let running=false,pending=false;
+    async function renderMermaid(){
+      if(running){ pending=true; return; } running=true;
+      try{
+        // Re-query the LIVE DOM each run instead of a boot-time NodeList: liveRefresh()
+        // replaces #page innerHTML with freshly server-rendered <pre class="mermaid"> nodes,
+        // detaching the originally-captured nodes. Re-stash source only where absent so the
+        // fresh (unprocessed, data-src-less) nodes get stashed + rendered while already-
+        // rendered ones keep their original source for a clean theme re-parse.
+        const nodes=document.querySelectorAll('pre.mermaid');
+        nodes.forEach(function(n){ if(n.dataset.src==null) n.dataset.src=n.textContent; });
+        const dark=document.documentElement.getAttribute('data-theme')!=='light';
+        // Skip nodes that already proved unrenderable in a prior run: re-parsing them
+        // just flashes them blank then back to fallback on every theme toggle, and they
+        // can't succeed anyway. Only re-render diagrams that produced an SVG (or are new).
+        nodes.forEach(function(n){ if(n.dataset.mermaidFailed) return; n.removeAttribute('data-processed'); n.classList.remove('mermaid-fallback'); n.textContent=n.dataset.src; });
+        m.initialize({startOnLoad:false,theme:dark?'dark':'default',securityLevel:'strict',suppressErrorRendering:true});
+        // Empty/whitespace-only blocks can't parse ('No diagram type detected') and
+        // would poison the batch — leave them showing the (empty) source box. Also skip
+        // already-failed nodes (kept in their fallback state above).
+        const run=Array.prototype.filter.call(nodes,function(n){ return n.dataset.src.trim() && !n.dataset.mermaidFailed; });
+        // suppressErrors:true -> a bad diagram gets skipped, later valid ones still render.
+        await m.run({nodes:run,suppressErrors:true});
+        // Untrusted agent markdown is often malformed: if a node didn't gain an SVG,
+        // restore the readable source box (labelled via .mermaid-fallback) instead of
+        // leaving an error graphic/blank or a transparent placeholder. Iterate ALL nodes
+        // (not just run) so empty/whitespace-only blocks — excluded from run above — also
+        // fall through to the labelled fallback instead of an invisible 120px placeholder.
+        // Flag the failure so a later theme-only re-render leaves it untouched (no flash).
+        nodes.forEach(function(n){ if(n.dataset.mermaidFailed) return; if(!n.querySelector('svg')){ n.dataset.mermaidFailed='1'; n.removeAttribute('data-processed'); n.classList.add('mermaid-fallback'); n.textContent=n.dataset.src; } });
+      }catch(e){
+        // Import blocked (offline / CSP / firewalled jsdelivr): reveal + label the source
+        // so the reviewer sees a diagram couldn't load, not unexplained raw text.
+        document.querySelectorAll('pre.mermaid').forEach(function(n){ n.removeAttribute('data-processed'); n.classList.add('mermaid-fallback'); if(n.dataset.src!=null) n.textContent=n.dataset.src; });
+      }
+      running=false;
+      if(pending){ pending=false; renderMermaid(); }
+    }
+    await renderMermaid();
+    // Re-render on live theme toggle so a dark-baked palette isn't left on a white page.
+    let t; new MutationObserver(function(){ clearTimeout(t); t=setTimeout(renderMermaid,120); })
+      .observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
+    // Re-render after liveRefresh() swaps #page innerHTML: the server re-emits raw,
+    // unprocessed pre.mermaid nodes, so without this every diagram reverts to the stuck
+    // transparent 'Loading diagram…' placeholder. Debounced (same 120ms as the theme
+    // observer); the re-run naturally re-stashes + renders only the fresh unrendered nodes.
+    const pg=document.getElementById('page');
+    if(pg){ let t2; new MutationObserver(function(){ clearTimeout(t2); t2=setTimeout(renderMermaid,120); })
+      .observe(pg,{childList:true}); }
+  } else if(nodes.length){
+    // Static export: no mermaid loaded (offline, no network). Reveal + label the source
+    // box on every diagram so it reads as legible 'diagram source', not a transparent
+    // 'Loading diagram…' placeholder that never resolves.
+    nodes.forEach(function(n){ n.classList.add('mermaid-fallback'); });
+  }
+}catch(e){
+  // The CDN import() itself failed (offline / CSP / firewalled jsdelivr) before any
+  // render ran, so the placeholders are still transparent. Reveal + label the source
+  // on every diagram so it reads as 'preview unavailable', not a broken blank box.
+  document.querySelectorAll('pre.mermaid:not([data-processed])').forEach(function(n){ n.classList.add('mermaid-fallback'); });
+}
+</script>
 </body></html>`;
 }

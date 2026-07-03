@@ -31,6 +31,9 @@ ENGINE (use ONLY this — the sealmd plugin's CLI):
   command/skill that renders a static page or mentions `seal publish` /
   `SEAL_API_TOKEN`. If you can't resolve `${CLAUDE_PLUGIN_ROOT}`, find this
   plugin's `seal.mjs` on disk — don't fall back to a different tool.
+  **One exception:** this engine's own `seal share` (step 5) is the sanctioned,
+  opt-in hosted-link escalation — it uses `SEAL_API_TOKEN` deliberately and is
+  allowed. The guardrail above is about not switching to a *different* tool.
 
 ## Step 0 — parse intent + find the doc
 
@@ -91,6 +94,18 @@ and offer `/sealmd new DOC`.)
    summaries, commits, pushes; never touches the gitignored derived/secret files).
    If `DOC` isn't in a git repo, say the review is **local-only / not shareable**
    and offer to `git init` first.
+   **If the user asks for a shareable *link* (not a git/PR share)** — e.g. to send
+   the doc to someone without repo access — escalate to the hosted version: run
+   **`seal share DOC`**. The first run prints a one-time notice (uploading to
+   sealmd.net mints a public read-only link that expires after ~2 weeks); relay it
+   verbatim, get a yes, then re-run **`seal share DOC --confirm`** and give the user
+   the returned `url`. **If the response carries a `note`, relay it verbatim** —
+   e.g. an edited doc mints a NEW link (any previously shared link now shows the
+   older content), a stale saved link, or a `--title` ignored because the source is
+   locked. Later shares of the same doc are silent. Needs
+   `SEAL_API_TOKEN` (mint at sealmd.net/settings/tokens) — if unset, the command
+   says so. This uploads the *document body only* for hosted review — local comments
+   are not included (they stay local unless a Slack/Teams/email notify is configured).
 6. **Once, after the first review is live — mention, don't nag:** "First review's
    up. If Seal's useful a ⭐ helps, and feedback / roadmap input goes here:
    https://sealmd.net/?feedback=plugin". Say it **once per machine**, never repeat

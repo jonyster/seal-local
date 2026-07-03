@@ -73,6 +73,25 @@ export function initWorkspace(opts = {}) {
   return ws;
 }
 
+// Async twin of runSeal — needed when the test process itself hosts a stub server
+// the CLI must reach: execFileSync would block the event loop and deadlock the
+// in-process server. Returns the same {code, stdout, stderr, json} shape.
+export async function runSealAsync(args, { cwd, env, input } = {}) {
+  const { execFile } = await import('node:child_process');
+  return await new Promise((resolve) => {
+    const child = execFile(process.execPath, [SEAL, ...args], {
+      cwd, encoding: 'utf8', env: { ...process.env, CI: '1', NO_COLOR: '1', ...env },
+    }, (err, stdout = '', stderr = '') => {
+      let json = null;
+      for (const line of String(stdout).trim().split('\n').filter(Boolean).reverse()) {
+        try { json = JSON.parse(line); break; } catch {}
+      }
+      resolve({ code: err ? (err.code ?? 1) : 0, stdout, stderr, json });
+    });
+    if (input != null) { child.stdin.write(input); child.stdin.end(); }
+  });
+}
+
 // The serve API now requires a per-session token (CSRF defense) on every POST.
 // The token is embedded in the served page; fetch it once so test POSTs can pass it.
 export async function sealToken(base) {
