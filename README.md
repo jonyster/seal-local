@@ -36,7 +36,7 @@ Your agent writes a PRD, a spec, an RFC. Then a human has to **actually read it*
 - **Sign-off is your PR** — when the doc's ready, open a GitHub PR (`seal pr`) and your team approves or comments on it on GitHub. Seal doesn't invent its own approval state.
 - **No lock-in** — it's two Markdown files in your repo. Diff them, commit them, own them.
 
-> The local tier is **honest, not cryptographic**: authors are self-asserted and the sidecar is editable text — `git diff` and git history are the audit trail. Verified identity + an in-app, identity-verified approval workflow are the paid `seal publish` step. Everything else is right here, free.
+> The local tier is **honest, not cryptographic**: authors are self-asserted and the sidecar is editable text — `git diff` and git history are the audit trail (tamper-**evident** via a sha256 content-hash, not tamper-proof). Verified identity + an in-app, identity-verified approval workflow are the separate paid `seal publish` step. Everything else is right here, free.
 
 ---
 
@@ -54,7 +54,7 @@ doc.seal.md       the sidecar: comments, suggestions, state             ← comm
 doc.review.html   a self-contained review page                          ← generated, gitignored
 ```
 
-`doc.seal.md` is human-readable Markdown whose records are structured JSON blocks — readable in any editor, diffable in any PR, parseable by the tool.
+`doc.seal.md` is human-readable Markdown whose records live in guarded `json seal:<kind>` blocks — readable in any editor, diffable in any PR, parseable by the tool.
 
 ---
 
@@ -68,9 +68,10 @@ Once installed (see [Install](#install) below), just say:
 /sealmd doc.md
 ```
 
-`/sealmd` is the only command most people need. **New doc** → it asks the owner,
-your role, and how to share, then opens the live review. **Existing doc** → it
-just opens it. (`/seal-new` and `/seal-open` are the explicit versions.)
+`/sealmd` is the only command most people need. **New doc** → it asks the owner
+and your role, then opens the live review. **Existing doc** → it just opens it.
+(`/seal-new` and `/seal-open` are the explicit versions; `/seal-role` adds another
+role-tailored summary.)
 
 In the page → pick a **role** for a tailored summary → select text to **Comment / Suggest** → **Accept** a suggestion (it rewrites `doc.md`). When the doc's ready, open a GitHub PR (`seal pr`) and your team signs off there.
 
@@ -101,11 +102,15 @@ In the page → pick a **role** for a tailored summary → select text to **Comm
 <details>
 <summary>Power users — drive the CLI directly</summary>
 
+The whole engine is one plain Node CLI: `skills/seal-review/scripts/seal.mjs`. Subcommands: `start`, `comment`, `accept`, `resolve`, `reopen`, `reply`, `dismiss`, `pending`, `status`, `summary`, `pr`, `share`, `serve`, `render`, `commit`, `init`, `pull`, `doctor`, `hash`. (Suggestions are filed via `comment` with `old → new` and applied via `accept`.)
+
 ```bash
 ENG="node /path/to/sealmd/skills/seal-review/scripts/seal.mjs"
-$ENG start   doc.md                             # init-if-needed + open live review
+$ENG start   doc.md                                                  # init-if-needed + open live review
 $ENG comment --in doc.md --body "tighten scope" --anchor "exact span" --mention alice
-$ENG pr      --in doc.md                         # open a GitHub PR for sign-off (via gh)
+$ENG comment --in doc.md --anchor "old text" --suggest "new text"    # a suggestion
+$ENG accept  --in doc.md <id>                                        # apply the suggestion to doc.md
+$ENG pr      --in doc.md                                             # open a GitHub PR for sign-off (via gh)
 ```
 </details>
 
@@ -134,17 +139,17 @@ flowchart TD
     S["⚙️ sealmd serve · 127.0.0.1 (loopback)"]
     A["🤖 AI agent"]
     F["📄 doc.md + doc.seal.md"]
-    G["🔀 git / PR"]
-    X["📣 GitHub · Slack · Email"]
+    G["🔀 git / PR (sign-off)"]
+    N["📣 Slack · Teams · Email (opt-in)"]
 
     H -->|"comment · suggest · @tag"| S
     S -->|"writes"| F
-    F -->|"commit"| G
+    F -->|"commit · seal pr"| G
     S <-->|"SEAL_EVENT ⇄ role summary"| A
-    A -->|"share (via MCP)"| X
+    S -.->|"opt-in webhooks"| N
 ```
 
-The review server binds `127.0.0.1` and token-authenticates every action. The page **writes your files**; each action streams a `SEAL_EVENT` to the agent, which writes back tailored summaries and shares via your MCPs. There's no backend of ours — the core review loop needs no keys; only opt-in email/Slack notifications do. Git is the transport between people.
+The review server binds `127.0.0.1` and token-authenticates every action. The page **writes your local files**; each action streams a `SEAL_EVENT` to the agent, which writes back role-tailored summaries. There's no backend of ours — the core review loop needs no keys; only opt-in Slack / Teams / email notifications make any outbound call. Git is the transport between people.
 
 ---
 
@@ -156,48 +161,50 @@ The review server binds `127.0.0.1` and token-authenticates every action. The pa
 | **Anchored comments** | Select text → comment. Click a highlight → jump to its comment, and back. |
 | **Suggestions** | Propose `old → new`; **Accept** applies it straight to `doc.md`. |
 | **Resolve / reopen** | Mark a comment thread resolved, or reopen it. |
+| **Rich rendering** | Mermaid diagrams, LaTeX math (KaTeX — self-hosted, offline), and task-list checkboxes (native, disabled inputs — offline) all render in the page. |
 | **Sign-off via PR** | When the doc's ready, open a GitHub PR (`seal pr`, via local `gh`); your team approves/merges it on GitHub. |
-| **@mentions** | Tag people (auto-scraped from the doc); notify via git, Slack, Teams, email. |
-| **Share** | A GitHub PR (via local `gh`), a portable HTML file, or a paid hosted link. |
+| **@mentions** | Tag people (auto-scraped from the doc); notify via opt-in Slack / Teams / email. |
+| **Share** | A GitHub PR (via local `gh`), a portable self-contained HTML file, or a hosted read-only link (`seal share`). `seal share` uploads the doc **body** to sealmd.net for a ~2-week public read-only link — it needs a `SEAL_API_TOKEN` (mint one at [sealmd.net/settings/tokens](https://sealmd.net/settings/tokens)) and is consent-gated by a one-time notice, so it's the one sharing path that leaves your machine. It is **not** the paid identity-verified approval flow — that's the separate hosted `seal publish`. |
 | **Dark by default** | Calm-paper light + dark, remembers your choice. |
 
 ---
 
 ## What it does — and doesn't
 
-**Does** — anchored comments and suggestions on the live text, **Accept** that rewrites `doc.md`, resolve/reopen threads, role-tailored summaries, and a self-contained offline review **file** that makes no network calls of its own.
+**Does** — anchored comments and suggestions on the live text, **Accept** that rewrites `doc.md`, resolve/reopen threads, role-tailored summaries, rich rendering (Mermaid diagrams, LaTeX math via KaTeX, native checkboxes), and a self-contained review **file** whose only outbound call is the Mermaid diagram runtime (fetched from a pinned CDN, and only when the doc actually has a diagram — gracefully falling back to the diagram source when offline).
 
-**Doesn't** — verify identity (authors are self-asserted), make the sidecar immutable (it's editable text — `git diff` is the backstop), track its own approval state (sign-off is your GitHub PR), or guarantee notification delivery. Cryptographic identity and an in-app, identity-verified approval workflow are the hosted `seal publish` boundary.
+**Doesn't** — verify identity (authors are self-asserted), make the sidecar immutable (it's editable text — `git diff` and the sha256 content-hash are the backstop), track its own approval/quorum state (sign-off is your GitHub PR), or guarantee notification delivery. Cryptographic identity and an in-app, identity-verified approval workflow are the hosted `seal publish` boundary.
 
-> Two honest caveats: (1) the offline guarantee is about the generated `doc.review.html` **file** — while `seal serve` runs it is a local web server (loopback-bound and token-authenticated, but a server); (2) "no network calls" means none of its own — external images or links you put in the doc still load on open.
+> Two honest caveats: (1) the offline guarantee is about the generated `doc.review.html` **file** — while `seal serve` runs it is a local web server (loopback-bound and token-authenticated, but a server); (2) the review file makes exactly **one** network call of its own — the Mermaid diagram runtime, loaded via a runtime `import()` from a pinned jsdelivr CDN, and only if the doc contains a diagram (it falls back to showing the diagram source when offline or CSP-blocked). Everything else — CSS, fonts, the JS shell, math (KaTeX is vendored/self-hosted), checkboxes, comments, suggestions — is **inlined** into the single file; external images or links you put in the doc also load on open.
 
 ---
 
 ## Data handling
 
-sealmd runs on your machine and stores everything in your own repo (`doc.md` + `doc.seal.md`). **No telemetry. Nothing is sent to the author or any sealmd service.**
+sealmd runs on your machine and stores everything in your own repo (`doc.md` + `doc.seal.md`). **No telemetry. Nothing is sent to the author or any sealmd service by default.**
 
-The only outbound network is **opt-in notifications**, off by default:
+Outbound network is **opt-in only**, off by default:
 
 | Channel | Fires when you set | Data sent | To |
 |---|---|---|---|
-| Slack / Teams | `--slack-webhook` / `--teams-webhook` (or `SEAL_*_WEBHOOK`) | event text (who/what/doc title) | the webhook **you** provide |
-| Email | `SEAL_RESEND_KEY` + `--email-to` | event text | [Resend](https://resend.com) under **your** key |
-| Share / sync | your connected MCP (GitHub, etc.) or local `gh` CLI | what that channel sends | the service **you** connected |
+| Slack / Teams | `--slack-webhook` / `--teams-webhook` (or `SEAL_SLACK_WEBHOOK` / `SEAL_TEAMS_WEBHOOK`) | event text (who / what / doc title) | the webhook **you** provide |
+| Email | `SEAL_RESEND_KEY` + `--email-to` (`SEAL_EMAIL_TO` / `SEAL_EMAIL_FROM`) | event text | [Resend](https://resend.com) under **your** key |
+| GitHub PR | `seal pr` / `seal commit --push` | your commits & PR | GitHub, via your local `gh` CLI |
+| Hosted read-only link | `seal share` (needs `SEAL_API_TOKEN`) | the **document body** | sealmd.net — mints a ~2-week-expiring public read-only link; consent-gated by a one-time notice |
 
-Webhook URLs and keys live in `*.seal.notify.json`, which is gitignored. Remove the flags/env and the tool makes zero outbound calls.
+A portable HTML file (`seal render`) sends **nothing**. Webhook URLs and keys live in `*.seal.notify.json`, which is gitignored — remove the flags/env and the tool makes zero outbound calls. `seal share` is the one path that leaves your machine, and it is distinct from the paid identity-verified `seal publish` approval flow.
 
 ---
 
 ## Roadmap
 
-Fuzzy anchor relocation · `seal watch` auto-refresh · committed-HTML mode · git-provenance / signed-commit identity.
+Fuzzy anchor relocation · `seal watch` auto-refresh · committed-HTML mode · git-provenance / signed-commit identity. *(Unshipped — not available yet.)*
 
 ---
 
 <div align="center">
 
-**MIT** · built to be forked · PRs welcome
+**MIT** · zero runtime dependencies · Node ≥18 · built to be forked · PRs welcome
 
 *For the agents that write the docs — and the people who review them.*
 
