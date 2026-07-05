@@ -74,11 +74,13 @@ and offer `/sealmd new DOC`.)
 3. **Your role** — **ask: "What's your role for this review?"** (Compliance, Eng,
    PM, Legal, a job title — anything). You'll generate that role's summary so
    their view is tailored from the first open.
-4. **Sharing — don't ask; auto-detect.** Sharing is always git, so there's no
-   choice to present. Repo has a remote → step 5 shares it by commit + push. No
+4. **Sharing — don't ask about transport; auto-detect.** Sharing is always git,
+   so there's no transport choice to present. Repo has a remote → step 5 commits,
+   and pushes **only after the one-time plain-language yes** (see step 5). No
    remote (or not a repo) → tell the user it's **local-only / saved on disk** and
    offer to add one (`git remote add origin <url>`, or open from a cloned repo).
-   Never show a sharing menu.
+   Never show a sharing menu — the only sharing question is that single
+   push consent.
 5. **Set up + start:**
    ```bash
    seal init   --in DOC --owner "<owner>"
@@ -89,9 +91,17 @@ and offer `/sealmd new DOC`.)
    Build `<tmp.json>` and set `"src":"blk-N"` on each `key_decision` /
    `relevant_section` (from `seal blocks`) so summary points link into the Full
    doc. See `/seal-role` for the full schema.
-   **In a git repo, COMMIT the review so it's shareable — don't just remind.** Run
-   **`seal commit DOC --push`** (one call: stages the doc + review file +
-   summaries, commits, pushes; never touches the gitignored derived/secret files).
+   **In a git repo, COMMIT the review so nothing is lost — don't just remind.** Run
+   **`seal commit DOC`** (one call: stages the doc + review file +
+   summaries, commits; never touches the gitignored derived/secret files).
+   **Before the first push, ask ONCE — in plain language, the user may not be
+   technical** (AskUserQuestion): "Send this review to your team's shared project
+   (GitHub) so teammates can see it, or keep it only on this computer?" Options:
+   **Share with team** / **Keep on this computer**. Remember the answer for this
+   doc: share → this and every later commit uses `seal commit DOC --push`; keep
+   local → plain `seal commit DOC` from then on, no re-asking (mention they can
+   say "share it with the team" anytime to change). **Never push without that one
+   yes, and never run `seal pr` unless the user asked for a PR.**
    If `DOC` isn't in a git repo, say the review is **local-only / not shareable**
    and offer to `git init` first.
    **If the user asks for a shareable *link* (not a git/PR share)** — e.g. to send
@@ -114,9 +124,11 @@ and offer `/sealmd new DOC`.)
 ## While people review
 
 After a new batch of comments/suggestions (or when the user's done), **commit
-again** with **`seal commit DOC --push`**. Each commit is what collaborators pull
-to see the latest review. When the doc is ready to ship, open a PR with **`seal
-pr`** — approval happens there, on GitHub.
+again** with **`seal commit DOC`** — add `--push` only if the user already chose
+**Share with team** (the one-time question above; if it was never asked, ask it
+now). Each pushed commit is what collaborators pull to see the latest review.
+When the doc is ready to ship and the user asks, open a PR with **`seal pr`** —
+approval happens there, on GitHub. Never open a PR unprompted.
 
 ## While it's open
 

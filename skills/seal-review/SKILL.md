@@ -91,9 +91,13 @@ shareability + owner status to stderr — **act on it**:
 - **Owner unknown** (no `--owner`, no `git config user.name`) → **ask the user who
   owns the doc** (who reviewers should address and @mention), then pass
   `--owner "Name"`.
-- Always remind the user to **commit `doc.md` + `doc.seal.md`** so every
-  collaborator sees the review. The sidecar is the shareable artifact — git is
-  the transport. (The `*.review.html` is derived and gitignored.)
+- **Commit `doc.md` + `doc.seal.md` for the user** (`seal commit doc.md`) so the
+  review is never lost — don't just remind. The sidecar is the shareable
+  artifact — git is the transport. (The `*.review.html` is derived and
+  gitignored.) **Pushing needs one plain-language yes first** — ask once per doc
+  ("Send this review to your team's shared project (GitHub) so teammates can see
+  it, or keep it only on this computer?"), remember the answer, and never run
+  `seal pr` unless the user asked for a PR.
 
 ## Commands
 
@@ -119,16 +123,19 @@ do not present `--author`/comment authorship as verified.
 ## How to drive it
 
 1. **Read `doc.md`** so you understand what is being reviewed.
-2. **`init`** if there is no `doc.seal.md` yet (check first). Otherwise run
-   **`status`** to see where the review stands.
+2. **`start doc.md`** — the default. It inits if needed and opens the **live**
+   review server in the background (give the user the `http://127.0.0.1:…` URL).
+   If a review already exists and you only need its state, run **`status`**.
 3. **File comments** the user dictates. For a comment about a specific passage,
    pass `--anchor` with the **exact** quoted text — if the engine says
    "not found verbatim" or "ambiguous", copy a longer exact span. Anchoring is
    deterministic: no fuzzy matching (so it never silently mis-points).
-4. **`render`** (mutating commands auto-render). **Offer to open** the page —
-   do not auto-open. Tell the user the absolute path and the open command.
-5. **Report**: the review-page path, open comments, and any "context changed"
-   comments (their quoted text no longer exists in the doc — surface these).
+4. **Static `render` is the fallback**, not the result — use it only when the
+   user wants a frozen/offline file to send (mutating commands auto-render it
+   anyway). **Offer to open**; do not auto-open.
+5. **Report**: the live URL (or page path), open comments, and any "context
+   changed" comments (their quoted text no longer exists in the doc — surface
+   these).
 
 ### Role-tailored summaries
 
@@ -264,10 +271,11 @@ This is how the local reviewer ↔ local AI loop closes without any hosted servi
 > output stays the zero-network file you commit/send. Use `serve` for a live
 > session, `render` for a frozen, offline, shareable review page.
 
-### Setup — ASK how they want to notify peers about comments/changes
+### Notifying peers about comments/changes
 
-When setting a doc up for review (before/at `init`), **ask the user how they want
-their peers and the doc owner to be told about new comments and changes.** Offer:
+Default to **git-native (option 1)** without asking — it needs no setup and no
+secrets. Offer the other channels only if the user asks how teammates get
+notified (or asks for Slack/Teams/email):
 
 1. **Git-native (default, zero infra)** — `@mention` people in comments; commit
    the sidecar; the `cc @handle` line in `doc.seal.md` shows in the PR diff so

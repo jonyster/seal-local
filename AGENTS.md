@@ -8,7 +8,7 @@ the canonical, tool-agnostic guide; the per-tool files (`.cursor/rules/…`,
 
 ## The model
 
-Two committed files per document, side by side. Think Google-Docs-style review, but local and git-native: role-tailored summaries, anchored comments, and suggestions (propose old→new; Accept applies the change to the doc). Local-first: the review page makes no external requests, and Slack/Teams/email notifications are opt-in (off unless you configure a webhook or key):
+Two committed files per document, side by side. Think Google-Docs-style review, but local and git-native: role-tailored summaries, anchored comments, and suggestions (propose old→new; Accept applies the change to the doc). Local-first: the review page makes no external requests (one exception: the pinned Mermaid CDN runtime, fetched only when the doc contains a diagram, with an offline fallback), and Slack/Teams/email notifications are opt-in (off unless you configure a webhook or key):
 
 - `doc.md` — the document under review (you read & write it).
 - `doc.seal.md` — the sidecar: comments and suggestions, as
@@ -56,8 +56,7 @@ When a human wants an interactive review, **you are the loop**:
 3. Stop the background process when the user is done.
 
 No agent is needed for the non-generative actions (comment, mention, accept,
-dismiss, edit, status, render) — only a *new typed role* (generate) and *MCP
-share* call back to you. Everything writes the local files; git is the transport.
+dismiss, edit, status, render) — only a *new typed role* (generate) calls back to you. Everything writes the local files; git is the transport.
 
 ## Guarantees / non-goals
 

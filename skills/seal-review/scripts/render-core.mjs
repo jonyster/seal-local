@@ -291,9 +291,13 @@ export function deriveSummary(md, wordCount) {
   const relevant_sections = [];
   // Drive off the rendered block list so each section's src=blk-N matches the
   // anchor the renderer emits (and so fenced "## ..." inside code never counts).
+  // b.text is tag-stripped RENDERED html, so it is already HTML-escaped ("&amp;").
+  // Decode it back to plain text here — the summary renderer (summaryReadyInner)
+  // escapes exactly once on output, so leaving entities in would double-escape
+  // ("Goals & Non-Goals" → "Goals &amp;amp; Non-Goals").
   for (const b of markdownBlocks(md)) {
     if (b.tag !== 'h2') continue;
-    const label = b.text.replace(/[*_`]/g, '').trim();
+    const label = decodeEntities(b.text).replace(/[*_`]/g, '').trim();
     if (label) {
       key_decisions.push({ label: 'Section', value: label, src: b.blk });
       relevant_sections.push({ section: label, detail: 'See the Full doc for this section.', src: b.blk });
@@ -391,7 +395,10 @@ function cardActions(c) {
   if (c.accepted) return '<div class="cacc">✓ applied to the document</div>';
   if (c.status === 'resolved') return '';
   const accept = c.suggestion != null ? `<button class="btn primary tiny" data-accept="${escapeHtml(c.id)}">Accept</button>` : '';
-  const row = `<div class="cactions owneract">${accept}<button class="btn ghost tiny" data-dismiss="${escapeHtml(c.id)}">Dismiss</button></div>`;
+  // Reply threads through the existing POST /api/reply — live server only (the
+  // static export has no server to save to, so its markup stays unchanged).
+  const reply = RENDER_MODE === 'serve' ? `<button class="btn ghost tiny" data-reply="${escapeHtml(c.id)}">Reply</button>` : '';
+  const row = `<div class="cactions owneract">${reply}${accept}<button class="btn ghost tiny" data-dismiss="${escapeHtml(c.id)}">Dismiss</button></div>`;
   // In the static export the action row is hidden (no server to save to), leaving
   // suggestion cards with a proposal but no visible way to accept/resolve. Emit a
   // small inline note in its place so recipients know how to act on it.
@@ -1011,6 +1018,11 @@ export function renderReviewPage({
   .static-act-note code{font-size:11px;background:var(--fill);border:1px solid var(--line);border-radius:4px;padding:0 4px}
   body.can-edit .static-act-note{display:none}
   .cacc{font-size:11px;color:var(--ins);margin-top:8px;font-weight:600}
+  /* inline reply composer (serve mode) — matches the selection composer inputs */
+  .replybox{margin-top:8px}
+  .replybox[hidden]{display:none}
+  .replybox textarea{width:100%;border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit;font-size:13px;resize:vertical;outline:none;color:var(--ink);background:var(--input-fill);min-height:42px;margin-bottom:4px}
+  .replybox textarea:focus{border-color:var(--seal);box-shadow:0 0 0 2px var(--seal-soft)}
   .sc-email{width:100%;border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit;font-size:13px;outline:none;color:var(--ink);background:var(--input-fill);margin-bottom:7px}
   .sc-email:focus{border-color:var(--seal);box-shadow:0 0 0 2px var(--seal-soft)}
   .sc-email.autofilled{border-color:var(--seal-line);background:var(--seal-soft)}
@@ -1887,9 +1899,35 @@ async function ownerPost(url,payload,msg){
     else toast('Error: '+((j&&j.error)||'failed'));}
   catch(e){setOnline(false);toast('Server error: '+e.message);}
 }
+// ---- inline reply composer (serve mode): Reply button reveals a textarea that
+// POSTs to the existing /api/reply; liveRefresh() then re-renders the thread. ----
+function openReplyBox(btn){
+  const card=btn.closest('.card');if(!card)return;
+  let box=card.querySelector('.replybox');
+  if(box){box.hidden=!box.hidden;if(!box.hidden)box.querySelector('textarea').focus();return;}
+  box=document.createElement('div');box.className='replybox';
+  box.innerHTML='<textarea placeholder="Reply…"></textarea>'
+    +'<div class="sc-row"><span class="spacer"></span>'
+    +'<button class="btn ghost tiny" data-rcancel>Cancel</button>'
+    +'<button class="btn primary tiny" data-rsend="'+escapeAttr(btn.dataset.reply)+'">Reply</button></div>';
+  const row=card.querySelector('.cactions');
+  if(row)row.insertAdjacentElement('beforebegin',box);else card.appendChild(box);
+  box.querySelector('textarea').focus();
+}
+async function sendReply(btn){
+  const box=btn.closest('.replybox');if(!box)return;
+  const ta=box.querySelector('textarea');const bodyTxt=ta.value.trim();
+  if(!bodyTxt){ta.focus();return;}
+  btn.disabled=true;
+  await ownerPost('/api/reply',{id:btn.dataset.rsend,author:cAuthor||'me',body:bodyTxt},'Reply saved');
+  btn.disabled=false;
+}
 document.addEventListener('click',e=>{
   const ac=e.target.closest('[data-accept]');if(ac){e.preventDefault();e.stopPropagation();ownerPost('/api/accept',{id:ac.dataset.accept},'Suggestion applied to doc.md');return;}
   const ds=e.target.closest('[data-dismiss]');if(ds){e.preventDefault();e.stopPropagation();ownerPost('/api/dismiss',{id:ds.dataset.dismiss},'Comment dismissed');return;}
+  const rp=e.target.closest('[data-reply]');if(rp){e.preventDefault();e.stopPropagation();openReplyBox(rp);return;}
+  const rs=e.target.closest('[data-rsend]');if(rs){e.preventDefault();e.stopPropagation();sendReply(rs);return;}
+  const rc=e.target.closest('[data-rcancel]');if(rc){e.preventDefault();e.stopPropagation();const b=rc.closest('.replybox');if(b)b.hidden=true;return;}
 },true);
 
 // ---- filename chip: reveal doc.md in the OS file manager (GitHub variant is a plain <a>) ----
@@ -1952,27 +1990,25 @@ try{
 }catch(e){}
 `)}</script>
 <script type="module">
-// Mermaid rendering. This exported .review.html is a file others open and is advertised
-// as offline ("this file makes no network calls"), so the STATIC export makes NO third-
-// party request: a jsdelivr import() from a shared file would both break that promise and,
-// because agent output is untrusted and mermaid v11's ~2.7 MB chunk graph can't be
-// integrity-verified through a dynamic import(), run unauditable third-party bytes in the
-// same document as the rendered untrusted doc. So static export leaves every diagram in the
-// labelled source-box fallback (the documented offline degrade). Only SERVE mode — the
-// owner's own live local session, where the page already declares a local origin — loads
-// mermaid, pinned to an exact patch (no floating major) with securityLevel:'strict'
-// (htmlLabels off, click/script disabled, SVG through mermaid's DOMPurify). No npm dep.
+// Mermaid rendering. BOTH modes attempt the same pinned-CDN dynamic import(): SERVE
+// (the owner's live local session) and the STATIC export (a shared .review.html opened
+// online renders diagrams too, instead of always showing the source box). Offline / CSP /
+// firewalled jsdelivr → the import() throws and the catch below restores the labelled
+// source-box fallback (the documented offline degrade), so a static file opened with no
+// network stays fully legible. Mermaid is pinned to an exact patch (no floating major)
+// with securityLevel:'strict' (htmlLabels off, click/script disabled, SVG through
+// mermaid's DOMPurify). No npm dep.
 // PARITY: this mermaid boot block is dual-implemented byte-for-byte in the hosted shell
 // (packages/core/review-page.mjs). renderMermaid + the theme observer + the #page
 // childList observer must stay textually identical across both; the ONLY intentional
 // differences are the import URL (pinned jsdelivr here vs self-hosted /vendor in hosted)
-// and this SERVE gate + the static-export else branch. Any edit here must be mirrored
-// there. renderMermaid re-queries pre.mermaid live on each run (not a boot-time NodeList)
+// and the SERVE-gated #page observer below. Any edit here must be mirrored there.
+// renderMermaid re-queries pre.mermaid live on each run (not a boot-time NodeList)
 // so it re-renders after liveRefresh() swaps #page innerHTML (SERVE mode only).
 const SERVE=${mode === 'serve' ? 'true' : 'false'};
 try{
   const nodes=document.querySelectorAll('pre.mermaid');
-  if(SERVE && nodes.length){
+  if(nodes.length){
     const m=(await import('https://cdn.jsdelivr.net/npm/mermaid@11.6.0/dist/mermaid.esm.min.mjs')).default;
     let running=false,pending=false;
     async function renderMermaid(){
@@ -2019,15 +2055,11 @@ try{
     // Re-render after liveRefresh() swaps #page innerHTML: the server re-emits raw,
     // unprocessed pre.mermaid nodes, so without this every diagram reverts to the stuck
     // transparent 'Loading diagram…' placeholder. Debounced (same 120ms as the theme
-    // observer); the re-run naturally re-stashes + renders only the fresh unrendered nodes.
+    // observer); the re-run naturally re-stashes + renders only the fresh unrendered
+    // nodes. SERVE only — a static export never swaps #page.
     const pg=document.getElementById('page');
-    if(pg){ let t2; new MutationObserver(function(){ clearTimeout(t2); t2=setTimeout(renderMermaid,120); })
+    if(SERVE&&pg){ let t2; new MutationObserver(function(){ clearTimeout(t2); t2=setTimeout(renderMermaid,120); })
       .observe(pg,{childList:true}); }
-  } else if(nodes.length){
-    // Static export: no mermaid loaded (offline, no network). Reveal + label the source
-    // box on every diagram so it reads as legible 'diagram source', not a transparent
-    // 'Loading diagram…' placeholder that never resolves.
-    nodes.forEach(function(n){ n.classList.add('mermaid-fallback'); });
   }
 }catch(e){
   // The CDN import() itself failed (offline / CSP / firewalled jsdelivr) before any

@@ -108,8 +108,8 @@ The whole engine is one plain Node CLI: `skills/seal-review/scripts/seal.mjs`. S
 ENG="node /path/to/sealmd/skills/seal-review/scripts/seal.mjs"
 $ENG start   doc.md                                                  # init-if-needed + open live review
 $ENG comment --in doc.md --body "tighten scope" --anchor "exact span" --mention alice
-$ENG comment --in doc.md --anchor "old text" --suggest "new text"    # a suggestion
-$ENG accept  --in doc.md <id>                                        # apply the suggestion to doc.md
+$ENG comment --in doc.md --body "why" --anchor "old text" --suggest "new text"   # a suggestion
+$ENG accept  --in doc.md --id <id>                                   # apply the suggestion to doc.md
 $ENG pr      --in doc.md                                             # open a GitHub PR for sign-off (via gh)
 ```
 </details>
@@ -192,7 +192,7 @@ Outbound network is **opt-in only**, off by default:
 | GitHub PR | `seal pr` / `seal commit --push` | your commits & PR | GitHub, via your local `gh` CLI |
 | Hosted read-only link | `seal share` (needs `SEAL_API_TOKEN`) | the **document body** | sealmd.net — mints a ~2-week-expiring public read-only link; consent-gated by a one-time notice |
 
-A portable HTML file (`seal render`) sends **nothing**. Webhook URLs and keys live in `*.seal.notify.json`, which is gitignored — remove the flags/env and the tool makes zero outbound calls. `seal share` is the one path that leaves your machine, and it is distinct from the paid identity-verified `seal publish` approval flow.
+A portable HTML file (`seal render`) sends **nothing of yours** — its only fetch is the pinned Mermaid runtime, and only when the doc contains a diagram (offline fallback: the diagram source). Webhook URLs and keys live in `*.seal.notify.json`, which is gitignored — remove the flags/env and the tool makes zero outbound calls. `seal share` is the one path that leaves your machine, and it is distinct from the paid identity-verified `seal publish` approval flow.
 
 ---
 

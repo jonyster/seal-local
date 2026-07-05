@@ -729,3 +729,76 @@ test('deriveSummary on a huge unicode doc with CRLF does not throw and stays cap
   assert.ok(s.relevant_sections.length <= 6);
   assert.equal(s.lead, 'Document ready for review.'); // no body para → fallback
 });
+
+// ---------------------------------------------------------------------------
+// deriveSummary — & in headings must be escaped exactly ONCE on output
+// ---------------------------------------------------------------------------
+test('deriveSummary keeps an & heading as plain text (no baked-in entities)', () => {
+  const s = deriveSummary('Lead.\n\n## Goals & Non-Goals\n\nbody', 5);
+  // the summary object carries PLAIN text; the renderer escapes on output
+  assert.equal(s.key_decisions[0].value, 'Goals & Non-Goals');
+  assert.equal(s.relevant_sections[0].section, 'Goals & Non-Goals');
+});
+
+test('auto-derived summary panel escapes an & heading exactly once (no &amp;amp;)', () => {
+  const html = renderReviewPage(minimalOpts({
+    mdRaw: '# T\n\nLead.\n\n## Goals & Non-Goals\n\nbody',
+    roles: [],   // no agent summary → generic auto-derived panel
+  }));
+  assert.ok(!html.includes('&amp;amp;'), 'double-escaped ampersand leaked into the page');
+  assert.ok(html.includes('Goals &amp; Non-Goals'), 'heading rendered once-escaped');
+});
+
+test('deriveSummary decodes other entities from rendered heading text (&lt; etc.)', () => {
+  const s = deriveSummary('Lead.\n\n## a < b\n\nbody', 5);
+  assert.equal(s.key_decisions[0].value, 'a < b');
+});
+
+// ---------------------------------------------------------------------------
+// mermaid — static export attempts the pinned CDN import, with offline fallback
+// ---------------------------------------------------------------------------
+const MERMAID_CDN = 'https://cdn.jsdelivr.net/npm/mermaid@11.6.0/dist/mermaid.esm.min.mjs';
+
+test('static export attempts the pinned mermaid CDN import (not gated on SERVE)', () => {
+  const html = renderReviewPage(minimalOpts({
+    mdRaw: '# T\n\n```mermaid\ngraph TD; A-->B;\n```\n',
+  }));
+  assert.ok(html.includes('const SERVE=false'), 'static export marks SERVE=false');
+  assert.ok(html.includes(`await import('${MERMAID_CDN}')`), 'pinned CDN import attempted');
+  assert.ok(!/if\(SERVE\s*&&\s*nodes\.length\)/.test(html), 'import no longer gated on SERVE');
+  // offline/CSP degrade: the catch restores the labelled source box
+  assert.ok(/catch\(e\)\{[\s\S]*mermaid-fallback/.test(html), 'import failure falls back to the labelled source box');
+});
+
+test('serve mode keeps the same pinned mermaid import and the #page observer stays serve-only', () => {
+  const html = renderReviewPage(minimalOpts({
+    mode: 'serve',
+    mdRaw: '# T\n\n```mermaid\ngraph TD; A-->B;\n```\n',
+  }));
+  assert.ok(html.includes('const SERVE=true'));
+  assert.ok(html.includes(`await import('${MERMAID_CDN}')`));
+  assert.ok(html.includes('if(SERVE&&pg)'), 'liveRefresh re-render observer gated to serve');
+});
+
+// ---------------------------------------------------------------------------
+// reply affordance — serve cards get a Reply button; static markup unchanged
+// ---------------------------------------------------------------------------
+test('serve mode renders a Reply button on each open comment card', () => {
+  const cmt = [
+    { id: 'c_1', author: 'ana', body: 'a comment', status: 'open' },
+    { id: 'c_2', author: 'bob', body: 'done', status: 'resolved' },
+    { id: 'c_3', author: 'cat', body: 'swap it', status: 'open', suggestion: 'new text', anchor: { quote: 'paragraph of content' }, anchor_status: 'here' },
+  ];
+  const html = renderReviewPage(minimalOpts({ mode: 'serve', comments: cmt }));
+  assert.ok(html.includes('data-reply="c_1"'), 'open comment card has Reply');
+  assert.ok(html.includes('data-reply="c_3"'), 'open suggestion card has Reply');
+  assert.ok(!html.includes('data-reply="c_2"'), 'resolved card has no Reply');
+  assert.ok(html.includes('data-rsend'), 'reply composer submit handler shipped');
+  assert.ok(html.includes("'/api/reply'"), 'reply posts to the existing /api/reply endpoint');
+});
+
+test('static export has no Reply affordance', () => {
+  const cmt = [{ id: 'c_1', author: 'ana', body: 'a comment', status: 'open' }];
+  const html = renderReviewPage(minimalOpts({ mode: 'static', comments: cmt }));
+  assert.ok(!html.includes('data-reply='), 'no Reply button in static export');
+});
