@@ -1026,6 +1026,28 @@ async function cmdShare() {
   if (!r.needs_consent) process.exit(0); // fetch's keepalive socket would otherwise hold the event loop open
 }
 
+// `seal mcp` — wire an MCP client to the hosted sealmd.net agent API using the
+// token the browser-connect flow stored (or SEAL_API_TOKEN). The connect flow
+// never shows the token, so without this a user would have to re-mint one by
+// hand just to set up MCP. Prints ready-to-paste configs; --json for machines.
+function cmdMcp() {
+  const base = (process.env.SEAL_API_BASE || 'https://www.sealmd.net').replace(/\/$/, '');
+  const token = process.env.SEAL_API_TOKEN || storedToken();
+  if (!token) die('no API token yet — open a live review and use Share → "Connect sealmd.net account", or mint one at ' + base + '/settings/tokens and set SEAL_API_TOKEN (or save it to ' + tokenFilePath() + '), then retry');
+  const endpoint = base + '/api/mcp';
+  const auth = 'Bearer ' + token;
+  if (flag('json')) {
+    console.log(JSON.stringify({ ok: true, action: 'mcp', endpoint, mcpServers: { seal: { url: endpoint, headers: { Authorization: auth } } } }, null, 2));
+    return;
+  }
+  console.log('seal MCP — hosted agent access (' + endpoint + ')\n');
+  console.log('Claude Code:\n  claude mcp add --transport http seal ' + endpoint + ' --header "Authorization: ' + auth + '"\n');
+  console.log('Cursor (~/.cursor/mcp.json):\n' + JSON.stringify({ mcpServers: { seal: { url: endpoint, headers: { Authorization: auth } } } }, null, 2) + '\n');
+  // Windsurf needs serverUrl, not url — the combined snippet silently fails there
+  console.log('Windsurf (~/.codeium/windsurf/mcp_config.json):\n' + JSON.stringify({ mcpServers: { seal: { serverUrl: endpoint, headers: { Authorization: auth } } } }, null, 2) + '\n');
+  console.log('The connect-flow token covers the standard loop (read / publish / comment). Tokens can never approve.');
+}
+
 // List every top-level block with its blk-N id, so a summary author can cite the
 // exact jump target (src) for each key_decision / relevant_section. Headings only
 // by default (the useful anchors); --all includes paragraphs/tables/etc.
@@ -2433,7 +2455,10 @@ Sharing:
   commit    stage + commit the review (doc + .seal.md + summaries) to git  [-m "msg"] [--push]
   share     escalate the doc to a hosted public read-only link (sealmd.net)
             first run prints a one-time notice; re-run with --confirm; then silent
-            [--confirm] [--title T]  (needs SEAL_API_TOKEN from sealmd.net/settings/tokens)
+            [--confirm] [--title T]  (token: Share → Connect in the live page,
+            or SEAL_API_TOKEN from sealmd.net/settings/tokens)
+  mcp       print ready-to-paste MCP client config (Claude Code / Cursor / Windsurf)
+            for the hosted agent API, using the connected token  [--json]
   pr        open/reuse a GitHub PR for the review + mirror the comments onto it
   pull      pull NEW comments from the PR back into the review  [--pr URL]
   summary   write a role-tailored summary  --role "Label" [--file j.json | --json '…' | stdin]
@@ -2486,6 +2511,7 @@ const COMMAND_FLAGS = {
   pull: { value: ['pr', ...RENDER_V], bool: RENDER_B },
   hash: { value: [], bool: [] },
   share: { value: ['title'], bool: ['confirm'] },
+  mcp: { value: [], bool: ['json'] },
   blocks: { value: [], bool: ['all'] },
   'backfill-src': { value: ['summary'], bool: [] },
   doctor: { value: [], bool: ['json'] },
@@ -2547,6 +2573,7 @@ function run() {
       case 'pull': cmdPull(); break;
       case 'hash': cmdHash(); break;
       case 'share': cmdShare().catch((e) => die(String(e.message || e))); break;
+      case 'mcp': cmdMcp(); break;
       case 'blocks': cmdBlocks(); break;
       case 'backfill-src': cmdBackfill(); break;
       case 'doctor': cmdDoctor(); break;
