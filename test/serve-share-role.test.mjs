@@ -13,7 +13,7 @@ async function withServe(fn) {
   runSeal(['init', '--in', ws.doc], { cwd: ws.dir });
   const port = 14000 + Math.floor(Math.random() * 50000);
   const base = `http://127.0.0.1:${port}`;
-  const env = { ...process.env, CI: '1', NO_COLOR: '1', PATH: '/usr/bin:/bin' };
+  const env = { ...process.env, CI: '1', NO_COLOR: '1', PATH: '/usr/bin:/bin', SEAL_TOKEN_FILE: '/dev/null' };
   delete env.SEAL_API_TOKEN;
   const child = spawn(process.execPath, [SEAL, 'serve', '--in', ws.doc, '--port', String(port)], {
     cwd: ws.dir, env, stdio: ['ignore', 'pipe', 'pipe'],

@@ -32,7 +32,8 @@
 // Sidecar defaults to <doc-without-.md>.seal.md; override with --sidecar.
 // ============================================================================
 
-import { readFileSync, writeFileSync, existsSync, realpathSync, renameSync, appendFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, realpathSync, renameSync, appendFileSync, readdirSync, statSync, mkdirSync, chmodSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -896,6 +897,22 @@ function cmdHash() { out({ ok: true, action: 'hash', content_hash: liveHash(docP
 // plugin's trust boundary, and the token still gates the actual upload.
 function shareStatePath(doc) { return doc.replace(/\.md$/i, '') + '.seal.share.json'; }
 
+// ---- hosted API token store -------------------------------------------------
+// The browser-connect flow (Share dialog → sealmd.net → POST /api/connect) writes
+// the token here so later shares need no env var. SEAL_API_TOKEN env still wins.
+// SEAL_TOKEN_FILE overrides the path (tests point it at a temp file so a real
+// ~/.seal/token on the dev machine can't leak into assertions).
+function tokenFilePath() { return process.env.SEAL_TOKEN_FILE || join(homedir(), '.seal', 'token'); }
+function storedToken() {
+  try { const t = readFileSync(tokenFilePath(), 'utf8').trim(); return t || null; } catch { return null; }
+}
+function storeToken(token) {
+  const p = tokenFilePath();
+  mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
+  writeFileSync(p, token + '\n', { mode: 0o600 });
+  try { chmodSync(p, 0o600); } catch {} // mode option is ignored when the file already exists
+}
+
 // Core share flow, callable from the CLI (cmdShare) AND the serve page
 // (/api/share). Returns a result object; throws Error on failure (the CLI
 // wrapper die()s, the serve route JSONs the message back to the dialog).
@@ -930,8 +947,12 @@ async function coreShare(doc, { confirm = false, title: wantedTitle = null } = {
       notice: `Sharing uploads "${basename(doc)}" to ${base} and mints a public, read-only link — anyone with the link can view it, it may be cached or indexed, and it expires after about two weeks. Aside from any Slack/Teams/email notifications you've set up, this is the only thing sealmd sends off your machine, and it uploads the document body only — your local comments are not part of this upload. Re-run with --confirm to proceed. After this, re-sharing this doc is silent.` };
   }
 
-  const token = process.env.SEAL_API_TOKEN;
-  if (!token) throw new Error('to share a hosted link, mint a token at ' + base + '/settings/tokens and set SEAL_API_TOKEN=<token> in the environment seal runs in, then retry');
+  const token = process.env.SEAL_API_TOKEN || storedToken();
+  if (!token) {
+    const e = new Error('to share a hosted link, use Connect in the Share dialog (seal serve), or mint a token at ' + base + '/settings/tokens and set SEAL_API_TOKEN=<token> in the environment seal runs in, then retry');
+    e.code = 'no_token'; // the serve dialog switches to the browser-connect flow on this
+    throw e;
+  }
   const md = readDoc(doc);
   if (!md.trim()) throw new Error('nothing to share — the doc is empty');
   // Identity: once we know the hosted source_id (captured on the first share) we
@@ -1599,6 +1620,9 @@ function cmdServe() {
   // per-session token (minted here, injected into the page) on every mutation. The
   // token is unguessable and same-origin-policy keeps a hostile page from reading it.
   const SESSION_TOKEN = randomBytes(18).toString('base64url');
+  // Browser-connect: single pending handshake (nonce + expiry). Minted by
+  // /api/connect/start, consumed once by the cross-origin /api/connect POST.
+  let pendingConnect = null;
   // Presence: the page polls /api/state every ~10s, so a recent poll means a browser
   // is open. Used to gate doc auto-pull + the brief-refresh loop to "only when viewed".
   let lastClientPollMs = 0;
@@ -1611,6 +1635,32 @@ function cmdServe() {
       const url = new URL(req.url, 'http://127.0.0.1');
       const sfs = req.headers['sec-fetch-site'];
       if (!hostOk(req)) return J(res, 403, { ok: false, error: 'forbidden host' });
+      // /api/connect is the ONE deliberately cross-origin route: the sealmd.net tokens
+      // page POSTs the freshly-minted token straight to this loopback server. It runs
+      // before the same-origin gates; its auth is the unguessable single-use nonce from
+      // /api/connect/start (10-min expiry), and the Origin must be exactly the hosted base.
+      if (url.pathname === '/api/connect' && (req.method === 'OPTIONS' || req.method === 'POST')) {
+        const allowed = new URL(process.env.SEAL_API_BASE || 'https://www.sealmd.net').origin;
+        const cors = { 'access-control-allow-origin': allowed, vary: 'Origin' };
+        const Jc = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json', ...cors }); res.end(JSON.stringify(obj)); };
+        if (req.method === 'OPTIONS') {
+          // access-control-allow-private-network: Chrome's Private Network Access
+          // preflight for public→loopback requests.
+          res.writeHead(204, { ...cors, 'access-control-allow-methods': 'POST', 'access-control-allow-headers': 'content-type', 'access-control-allow-private-network': 'true', 'access-control-max-age': '600' });
+          return res.end();
+        }
+        if ((req.headers.origin || '') !== allowed) return Jc(403, { ok: false, error: 'origin not allowed' });
+        const b = await readBody(req);
+        const pend = pendingConnect; pendingConnect = null; // single-use: any attempt burns it
+        if (!pend || String(b.state || '') !== pend.nonce || Date.now() > pend.exp) {
+          return Jc(403, { ok: false, error: 'connect request expired or unknown — reopen the Share dialog and click Connect again' });
+        }
+        const tok = String(b.token || '').trim();
+        if (!/^[\x21-\x7e]{20,300}$/.test(tok)) return Jc(400, { ok: false, error: 'that does not look like a token' });
+        storeToken(tok);
+        emitEvent({ type: 'connected', doc, hint: 'sealmd.net account connected — hosted share links now work without SEAL_API_TOKEN' });
+        return Jc(200, { ok: true });
+      }
       if (!originOk(req) || (sfs && sfs !== 'same-origin' && sfs !== 'none')) return J(res, 403, { ok: false, error: 'cross-site request blocked' });
       if (req.method !== 'GET' && req.headers['x-seal-token'] !== SESSION_TOKEN) return J(res, 403, { ok: false, error: 'missing or invalid session token' });
       if (req.method === 'GET' && url.pathname === '/') {
@@ -1674,7 +1724,25 @@ function cmdServe() {
           const r = await coreShare(doc, { confirm: !!b.confirm });
           if (r.url) emitEvent({ type: 'shared', url: r.url, doc });
           return J(res, 200, r);
-        } catch (e) { return J(res, 200, { ok: false, error: String(e.message || e) }); }
+        } catch (e) { return J(res, 200, { ok: false, error: String(e.message || e), code: e.code }); }
+      }
+      // browser-connect: mint the single-use nonce and hand back the hosted connect URL
+      if (req.method === 'POST' && url.pathname === '/api/connect/start') {
+        pendingConnect = { nonce: randomBytes(24).toString('base64url'), exp: Date.now() + 10 * 60 * 1000 };
+        const base = (process.env.SEAL_API_BASE || 'https://www.sealmd.net').replace(/\/$/, '');
+        // req.headers.host is loopback-validated above — it's the callback the hosted page POSTs to
+        return J(res, 200, { ok: true, url: base + '/settings/tokens?connect=' + encodeURIComponent(req.headers.host) + '&state=' + pendingConnect.nonce });
+      }
+      // paste fallback (same-origin, session-token gated like every mutation)
+      if (req.method === 'POST' && url.pathname === '/api/connect/token') {
+        const b = await readBody(req);
+        const tok = String(b.token || '').trim();
+        if (!/^[\x21-\x7e]{20,300}$/.test(tok)) return J(res, 200, { ok: false, error: 'that does not look like a token — copy the whole seal_sk_… value' });
+        storeToken(tok);
+        return J(res, 200, { ok: true });
+      }
+      if (req.method === 'GET' && url.pathname === '/api/connect/status') {
+        return J(res, 200, { ok: true, connected: !!(process.env.SEAL_API_TOKEN || storedToken()) });
       }
       // toggle auto-commit (commit+push after each comment/suggestion)
       if (req.method === 'POST' && url.pathname === '/api/autocommit') {

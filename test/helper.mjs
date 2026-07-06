@@ -48,7 +48,9 @@ export function runSeal(args, { cwd, env, input } = {}) {
   try {
     stdout = execFileSync(process.execPath, [SEAL, ...args], {
       cwd, encoding: 'utf8', input,
-      env: { ...process.env, CI: '1', NO_COLOR: '1', ...env },
+      // SEAL_TOKEN_FILE default: keep a real ~/.seal/token on the dev machine out of
+      // test assertions; tests that exercise the store point it at their own temp file.
+      env: { ...process.env, CI: '1', NO_COLOR: '1', SEAL_TOKEN_FILE: '/dev/null', ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
   } catch (e) {
@@ -80,7 +82,7 @@ export async function runSealAsync(args, { cwd, env, input } = {}) {
   const { execFile } = await import('node:child_process');
   return await new Promise((resolve) => {
     const child = execFile(process.execPath, [SEAL, ...args], {
-      cwd, encoding: 'utf8', env: { ...process.env, CI: '1', NO_COLOR: '1', ...env },
+      cwd, encoding: 'utf8', env: { ...process.env, CI: '1', NO_COLOR: '1', SEAL_TOKEN_FILE: '/dev/null', ...env },
     }, (err, stdout = '', stderr = '') => {
       let json = null;
       for (const line of String(stdout).trim().split('\n').filter(Boolean).reverse()) {

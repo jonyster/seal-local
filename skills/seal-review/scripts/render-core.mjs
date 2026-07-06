@@ -1911,21 +1911,59 @@ function renderShare(){
     const post=async confirm=>{
       try{return await(await fetch('/api/share',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(confirm?{confirm:true}:{})})).json();}
       catch(e){return {ok:false,error:e.message};}};
-    shareGo.onclick=async()=>{
-      shareGo.textContent='Checking…';shareGo.disabled=true;
-      const j=await post(false);
-      if(!j.ok){fail(j.error||'share failed');return;}
+    // agreed: the consent click sticks for this dialog session, so the auto-retry
+    // after browser-connect goes straight to upload instead of re-asking.
+    let agreed=false,connPoll=null;
+    const stopPoll=()=>{if(connPoll){clearInterval(connPoll);connPoll=null;}};
+    const runShare=async()=>{
+      stopPoll();
+      row.innerHTML='<p style="color:var(--muted);font-size:12px">Working…</p>';
+      const j=await post(agreed);
+      if(!j.ok){if(j.code==='no_token'){connectUI();return;}fail(j.error||'share failed');return;}
       if(j.url){showLink(j);return;}
       if(j.needs_consent){
         row.innerHTML='<p class="consent" style="font-size:12px">'+escapeText(j.notice)+'</p>'+
           '<button class="btn primary tiny" id="shareLinkYes">I understand — get link</button>';
         document.getElementById('shareLinkYes').onclick=async()=>{
           const y=document.getElementById('shareLinkYes');y.textContent='Uploading…';y.disabled=true;
+          agreed=true;
           const k=await post(true);
-          if(k.ok&&k.url)showLink(k);else fail(k.error||'share failed');
+          if(k.ok&&k.url)showLink(k);
+          else if(k.code==='no_token')connectUI();
+          else fail(k.error||'share failed');
         };
       }
     };
+    // No token yet → one-time browser connect: open the hosted tokens page in connect
+    // mode, poll until the token lands, then finish the share automatically.
+    function connectUI(){
+      row.innerHTML='<p style="font-size:12px">One-time setup: connect your sealmd.net account. A tab opens — click <b>Connect</b> there and your link finishes minting here.</p>'+
+        '<button class="btn primary tiny" id="connGo">Connect sealmd.net account</button>';
+      document.getElementById('connGo').onclick=async()=>{
+        const g=document.getElementById('connGo');g.textContent='Waiting for the other tab…';g.disabled=true;
+        let s;try{s=await(await fetch('/api/connect/start',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).json();}catch(e){s={ok:false,error:e.message};}
+        if(!s.ok){fail(s.error||'could not start connect');return;}
+        window.open(s.url,'_blank','noopener');
+        row.insertAdjacentHTML('beforeend',
+          '<p style="font-size:12px;color:var(--muted);margin-top:10px">Tab did not connect? Paste the token here instead:</p>'+
+          '<div class="sharebtns"><input id="connTok" type="password" placeholder="seal_sk_…" style="flex:1;min-width:0;background:transparent;color:inherit;border:1px solid var(--line,#444);border-radius:6px;padding:4px 8px;font:inherit;font-size:12px">'+
+          '<button class="btn ghost tiny" id="connSave">Save</button></div>');
+        document.getElementById('connSave').onclick=async()=>{
+          const v=document.getElementById('connTok').value.trim();if(!v)return;
+          try{const t=await(await fetch('/api/connect/token',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token:v})})).json();
+            if(t.ok){toast('Token saved ✓');runShare();}else toast('Error: '+(t.error||'invalid token'));}
+          catch(e){toast('Error: '+e.message);}
+        };
+        const t0=Date.now();
+        connPoll=setInterval(async()=>{
+          if(!row.isConnected){stopPoll();return;}
+          if(Date.now()-t0>5*60*1000){stopPoll();fail('connect timed out — try again');return;}
+          try{const st=await(await fetch('/api/connect/status')).json();
+            if(st.connected){stopPoll();toast('sealmd.net connected ✓');runShare();}}catch(e){}
+        },2000);
+      };
+    }
+    shareGo.onclick=()=>{shareGo.textContent='Checking…';shareGo.disabled=true;runShare();};
   }
   // Auto-push toggle — flips server-side AUTO_COMMIT so the sidecar is committed
   // and pushed after every change, keeping concurrent reviewers in sync.
