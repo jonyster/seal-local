@@ -67,6 +67,9 @@ test('gallery --bundle embeds review pages and drops file links', () => {
     assert.match(html, /class="embedded-doc" id="doc-0"/, 'review page embedded as JSON script');
     assert.match(html, /data-doc="0"/, 'card wired to embedded doc');
     assert.match(html, /id="viewer"/, 'overlay viewer present');
+    // display:flex on .viewer would defeat the hidden attribute — the close
+    // button then only blanks the iframe, leaving the bar stuck on screen
+    assert.match(html, /\.viewer\[hidden\]\{display:none\}/, 'hidden attribute must beat display:flex');
     assert.doesNotMatch(html, /href="doc\.review\.html"/, 'no sibling-file links in bundle');
     assert.ok(html.includes(JSON.stringify('bundle me').slice(1, -1)), 'comment body travels inside the bundle');
   } finally { ws.cleanup(); }

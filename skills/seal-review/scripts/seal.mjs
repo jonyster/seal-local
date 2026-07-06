@@ -2114,6 +2114,7 @@ function buildGalleryPage(entries, root, outFile, { bundle = false } = {}) {
   .empty-cta span{font-size:12px;color:var(--muted);max-width:52ch}
   .hidden{display:none !important}
   .viewer{position:fixed;inset:0;z-index:100;background:var(--app);display:flex;flex-direction:column}
+  .viewer[hidden]{display:none}
   .viewer .vbar{display:flex;align-items:center;gap:10px;padding:8px 16px;background:var(--panel-2);border-bottom:1px solid var(--line)}
   .viewer .vtitle{font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .viewer iframe{flex:1;border:0;width:100%}
