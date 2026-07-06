@@ -95,7 +95,9 @@ export function renderInline(text) {
   });
   // Inline math `$...$` — extract (as a code-span placeholder) before escaping so the
   // raw MathML survives and the TeX source is not mangled. Guards keep `$5 and $10` prose.
-  out = out.replace(/\$(?!\s)((?:\\\$|[^$\n])+?)(?<!\s)\$/g, (m, tex) => {
+  // Pandoc rule: a closing $ immediately followed by a digit is currency, not math —
+  // otherwise "$300/mo … ($25–90" pairs its two $s into one garbled formula.
+  out = out.replace(/\$(?!\s)((?:\\\$|[^$\n])+?)(?<!\s)\$(?!\d)/g, (m, tex) => {
     const token = ` CODE${codeSpans.length} `;
     codeSpans.push(renderMath(tex.replace(/\\\$/g, '$'), false));
     return token;
@@ -295,13 +297,27 @@ export function deriveSummary(md, wordCount) {
   // Decode it back to plain text here — the summary renderer (summaryReadyInner)
   // escapes exactly once on output, so leaving entities in would double-escape
   // ("Goals & Non-Goals" → "Goals &amp;amp; Non-Goals").
-  for (const b of markdownBlocks(md)) {
+  // Pair each h2 with the first prose sentence of its section body, so the
+  // fallback reads as a digest ("Market Strategy — Growth #1 is Israel or
+  // Brazil…") instead of a bare outline of headings.
+  const blocks = markdownBlocks(md);
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
     if (b.tag !== 'h2') continue;
     const label = decodeEntities(b.text).replace(/[*_`]/g, '').trim();
-    if (label) {
-      key_decisions.push({ label: 'Section', value: label, src: b.blk });
-      relevant_sections.push({ section: label, detail: 'See the Full doc for this section.', src: b.blk });
+    if (!label) continue;
+    let first = '';
+    for (let j = i + 1; j < blocks.length && !/^h[12]$/.test(blocks[j].tag); j++) {
+      const t = decodeEntities(blocks[j].text || '').replace(/\s+/g, ' ').trim();
+      if (blocks[j].tag === 'p' && t) { first = t; break; }
     }
+    // first sentence, capped — one clause of substance per section
+    if (first) {
+      const m = first.match(/^.{20,240}?[.!?](?=\s|$)/);
+      first = (m ? m[0] : first.slice(0, 240)).trim();
+    }
+    key_decisions.push({ label, value: first || 'See the Full doc for this section.', src: b.blk });
+    relevant_sections.push({ section: label, detail: first || 'See the Full doc for this section.', src: b.blk });
     if (key_decisions.length >= 8) break;
   }
   if (key_decisions.length === 0) key_decisions.push({ label: 'Length', value: `${wordCount} words` });

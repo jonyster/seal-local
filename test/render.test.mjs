@@ -125,6 +125,10 @@ test('renderMarkdown math: inline, block, fence -> MathML; prose $ stays text', 
   assert.ok(fence.includes('<math'), '```math fence renders MathML');
   const prose = renderMarkdown('Costs $5 and $10 total.');
   assert.ok(!prose.includes('<math') && prose.includes('$5'), 'lone $ amounts stay prose');
+  // Pandoc currency rule: a would-be closing $ followed by a digit is NOT math —
+  // three $-amounts in one paragraph must not pair into a formula.
+  const multi = renderMarkdown('Target $300-500/mo base, the math ($25-90 per 1k subs) says $50/mo gates.');
+  assert.ok(!multi.includes('<math') && multi.includes('$300-500/mo'), 'currency amounts paired into math');
 });
 
 test('renderMarkdown emphasis inside paragraph', () => {
@@ -270,12 +274,20 @@ test('deriveSummary picks first non-structural line as the lead', () => {
 test('deriveSummary collects ## sections into key_decisions and relevant_sections', () => {
   const md = 'Lead.\n\n## Alpha\n\n## Beta\n\n## Gamma';
   const s = deriveSummary(md, 7);
-  const labels = s.key_decisions.map((k) => k.value);
+  const labels = s.key_decisions.map((k) => k.label);
   assert.ok(labels.includes('Alpha'));
   assert.ok(labels.includes('Beta'));
   assert.ok(labels.includes('Gamma'));
-  assert.equal(s.key_decisions[0].label, 'Section');
   assert.ok(s.relevant_sections.some((r) => r.section === 'Alpha'));
+});
+
+test('deriveSummary pairs each section with its first prose sentence', () => {
+  const md = 'Lead.\n\n## Alpha\n\nFirst sentence of alpha section. Second one.\n\n## Beta\n\n- only a list';
+  const s = deriveSummary(md, 7);
+  const alpha = s.key_decisions.find((k) => k.label === 'Alpha');
+  assert.equal(alpha.value, 'First sentence of alpha section.');
+  const beta = s.key_decisions.find((k) => k.label === 'Beta');
+  assert.equal(beta.value, 'See the Full doc for this section.'); // no prose → pointer
 });
 
 test('deriveSummary caps relevant_sections at 6', () => {
@@ -305,7 +317,7 @@ test('deriveSummary tags each section with the blk-N of its heading', () => {
   const s = deriveSummary(md, 9);
   assert.equal(s.relevant_sections.find((r) => r.section === 'Alpha').src, 'blk-1');
   assert.equal(s.relevant_sections.find((r) => r.section === 'Beta').src, 'blk-3');
-  assert.equal(s.key_decisions.find((k) => k.value === 'Alpha').src, 'blk-1');
+  assert.equal(s.key_decisions.find((k) => k.label === 'Alpha').src, 'blk-1');
 });
 
 test('deriveSummary ignores a "## ..." line inside a code fence (no false section)', () => {
@@ -689,8 +701,8 @@ test('deriveSummary on an all-headings doc falls back on lead but still collects
   // (The single h1 `#` is NOT a `##` and must NOT be collected.)
   const s = deriveSummary('# Title\n\n## B\n\n## C', 3);
   assert.equal(s.lead, 'Document ready for review.');
-  const values = s.key_decisions.map((k) => k.value);
-  assert.deepEqual(values, ['B', 'C'], 'h2 sections not collected (or h1 leaked): ' + JSON.stringify(values));
+  const labels = s.key_decisions.map((k) => k.label);
+  assert.deepEqual(labels, ['B', 'C'], 'h2 sections not collected (or h1 leaked): ' + JSON.stringify(labels));
   assert.ok(s.relevant_sections.some((r) => r.section === 'B'));
 });
 
@@ -709,9 +721,9 @@ test('deriveSummary handles CRLF: lead and section labels carry no stray carriag
   const s = deriveSummary('# Title\r\n\r\nReal lead.\r\n\r\n## Section A\r\n\r\n## Section B\r\n', 4);
   assert.equal(s.lead, 'Real lead.');
   assert.ok(!/\r/.test(s.lead), 'CR leaked into lead');
-  const values = s.key_decisions.map((k) => k.value);
-  assert.deepEqual(values, ['Section A', 'Section B']);
-  for (const k of s.key_decisions) assert.ok(!/\r/.test(k.value), 'CR leaked into section value: ' + JSON.stringify(k.value));
+  const labels = s.key_decisions.map((k) => k.label);
+  assert.deepEqual(labels, ['Section A', 'Section B']);
+  for (const k of s.key_decisions) assert.ok(!/\r/.test(k.label), 'CR leaked into section label: ' + JSON.stringify(k.label));
 });
 
 test('deriveSummary preserves unicode in lead and section labels', () => {
@@ -736,7 +748,7 @@ test('deriveSummary on a huge unicode doc with CRLF does not throw and stays cap
 test('deriveSummary keeps an & heading as plain text (no baked-in entities)', () => {
   const s = deriveSummary('Lead.\n\n## Goals & Non-Goals\n\nbody', 5);
   // the summary object carries PLAIN text; the renderer escapes on output
-  assert.equal(s.key_decisions[0].value, 'Goals & Non-Goals');
+  assert.equal(s.key_decisions[0].label, 'Goals & Non-Goals');
   assert.equal(s.relevant_sections[0].section, 'Goals & Non-Goals');
 });
 
@@ -751,7 +763,7 @@ test('auto-derived summary panel escapes an & heading exactly once (no &amp;amp;
 
 test('deriveSummary decodes other entities from rendered heading text (&lt; etc.)', () => {
   const s = deriveSummary('Lead.\n\n## a < b\n\nbody', 5);
-  assert.equal(s.key_decisions[0].value, 'a < b');
+  assert.equal(s.key_decisions[0].label, 'a < b');
 });
 
 // ---------------------------------------------------------------------------
