@@ -459,13 +459,61 @@ function card(c) {
   ${quoted}<div class="ctext">${renderInline(c.body)}</div>${threadHtml}${cardActions(c)}</div>`;
 }
 
-const SEAL_SVG = `<svg viewBox="0 0 80 64" fill="none" stroke="currentColor" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M40 6 C41.74 6, 42.87 13.56, 45.21 14.25 C47.55 14.94, 52.6 9.19, 54.06 10.13 C55.52 11.07, 52.38 18.04, 53.98 19.89 C55.58 21.73, 62.93 19.62, 63.65 21.2 C64.37 22.78, 57.96 26.95, 58.31 29.37 C58.66 31.78, 65.98 33.98, 65.74 35.7 C65.49 37.42, 57.84 37.46, 56.83 39.69 C55.81 41.91, 60.79 47.71, 59.65 49.03 C58.51 50.34, 52.06 46.24, 50 47.56 C47.95 48.88, 48.99 56.46, 47.33 56.95 C45.66 57.44, 42.44 50.5, 40 50.5 C37.56 50.5, 34.34 57.44, 32.67 56.95 C31.01 56.46, 32.05 48.88, 30 47.56 C27.94 46.24, 21.49 50.34, 20.35 49.03 C19.21 47.71, 24.19 41.91, 23.17 39.69 C22.16 37.46, 14.51 37.42, 14.26 35.7 C14.02 33.98, 21.34 31.78, 21.69 29.37 C22.04 26.95, 15.63 22.78, 16.35 21.2 C17.07 19.62, 24.42 21.73, 26.02 19.89 C27.62 18.04, 24.48 11.07, 25.94 10.13 C27.4 9.19, 32.45 14.94, 34.79 14.25 C37.13 13.56, 38.26 6, 40 6 Z"/><circle cx="40" cy="32" r="13"/><path d="M33.5 32.5 L38 37 L47.5 26"/></svg>`;
+export const SEAL_SVG = `<svg viewBox="0 0 80 64" fill="none" stroke="currentColor" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M40 6 C41.74 6, 42.87 13.56, 45.21 14.25 C47.55 14.94, 52.6 9.19, 54.06 10.13 C55.52 11.07, 52.38 18.04, 53.98 19.89 C55.58 21.73, 62.93 19.62, 63.65 21.2 C64.37 22.78, 57.96 26.95, 58.31 29.37 C58.66 31.78, 65.98 33.98, 65.74 35.7 C65.49 37.42, 57.84 37.46, 56.83 39.69 C55.81 41.91, 60.79 47.71, 59.65 49.03 C58.51 50.34, 52.06 46.24, 50 47.56 C47.95 48.88, 48.99 56.46, 47.33 56.95 C45.66 57.44, 42.44 50.5, 40 50.5 C37.56 50.5, 34.34 57.44, 32.67 56.95 C31.01 56.46, 32.05 48.88, 30 47.56 C27.94 46.24, 21.49 50.34, 20.35 49.03 C19.21 47.71, 24.19 41.91, 23.17 39.69 C22.16 37.46, 14.51 37.42, 14.26 35.7 C14.02 33.98, 21.34 31.78, 21.69 29.37 C22.04 26.95, 15.63 22.78, 16.35 21.2 C17.07 19.62, 24.42 21.73, 26.02 19.89 C27.62 18.04, 24.48 11.07, 25.94 10.13 C27.4 9.19, 32.45 14.94, 34.79 14.25 C37.13 13.56, 38.26 6, 40 6 Z"/><circle cx="40" cy="32" r="13"/><path d="M33.5 32.5 L38 37 L47.5 26"/></svg>`;
 // Favicon = the same seal stamp. Data-URI favicons have no currentColor context,
 // so bake the brand stroke (#5266eb) in; crop viewBox to a square around the mark.
 const FAVICON_SVG = SEAL_SVG
   .replace('viewBox="0 0 80 64"', 'xmlns="http://www.w3.org/2000/svg" viewBox="8 0 64 64"')
   .replace('stroke="currentColor"', 'stroke="#5266eb"');
-const FAVICON_HREF = 'data:image/svg+xml;base64,' + Buffer.from(FAVICON_SVG).toString('base64');
+export const FAVICON_HREF = 'data:image/svg+xml;base64,' + Buffer.from(FAVICON_SVG).toString('base64');
+
+// Shared design tokens — the single source for the Seal look. The review page
+// interpolates this into its stylesheet; the gallery page (seal.mjs) imports it
+// so gallery + review headers can never drift apart.
+export const THEME_CSS = `
+  :root,:root[data-theme="light"]{
+    color-scheme:light;
+    --font-sans:'Roboto',system-ui,-apple-system,"Segoe UI","Helvetica Neue",Arial,sans-serif;
+    --font-mono:ui-monospace,"SF Mono","Roboto Mono",Menlo,Consolas,monospace;
+    --app:#f0f1f6;--paper:#ffffff;--panel:#f4f5f9;--panel-2:#fbfcfd;--panel-hover:#eceef4;
+    --line:rgba(112,115,147,0.10);--line-strong:rgba(112,115,147,0.16);
+    --ink:#1e1e2a;--ink-soft:#363644;--muted:#70707d;--faint:#9d9da8;--ink-press:#0d111c;
+    --seal:#5266eb;--seal-ink:#3e4fc9;--seal-soft:#eef0fe;--seal-line:#d2d9f4;--seal-press:#4354c8;
+    --ok:#036e43;--ok-line:#bfe3d0;--ok-soft:#e3f1ea;--ok-press:#025a37;
+    --amber:#a44200;--amber-soft:#f6ecdd;
+    --violet:#5266eb;--violet-soft:#eef0fe;--violet-ring:#b9c3ef;--violet-line:#d2d9f4;
+    --sev-high:#b3334c;
+    --ins:#036e43;--ins-soft:#e3f1ea;--del:#b3334c;--del-soft:#fbeae6;
+    --mark:#f3eccf;--mark-focus:#e9dcaf;
+    --fill:rgba(112,115,147,0.10);--fill-strong:rgba(112,115,147,0.16);
+    --thumb:#ffffff;--input-fill:#ffffff;--on-accent:#ffffff;--on-ok:#ffffff;
+    --w-read:400;--w-interact:500;--w-announce:500;
+    --r-paper:8px;--r-sm:4px;--r-md:8px;--r-lg:10px;--r-pill:9999px;
+    --ease:cubic-bezier(0.16,1,0.3,1);--t-fast:120ms;--t-base:180ms;--t-slow:260ms;--t-med:.22s;
+    --shadow-card:0 0 2px rgba(175,178,206,.56),0 1px 4px rgba(4,4,52,.10);
+    --shadow-pop:0 0 2px rgba(175,178,206,.56),0 6px 20px rgba(4,4,52,.12);
+    --shadow-soft:0 0 2px rgba(175,178,206,.5);--shadow:var(--shadow-pop);
+    --card-border:transparent;--toast-bg:#1e1e2a;--toast-ink:#ffffff;
+  }
+  :root[data-theme="dark"]{
+    color-scheme:dark;
+    --app:#10101a;--paper:#1e1e2a;--panel:#272735;--panel-2:#171721;--panel-hover:#30303f;
+    --line:rgba(180,183,200,0.12);--line-strong:rgba(180,183,200,0.20);
+    --ink:#f4f5f9;--ink-soft:#dddde5;--muted:#9d9da8;--faint:#70707d;--ink-press:#000000;
+    --seal:#8da4f5;--seal-ink:#a9bcff;--seal-soft:#23263a;--seal-line:#34385a;--seal-press:#6d86f0;
+    --ok:#77c599;--ok-line:#2a4a3a;--ok-soft:#18271f;--ok-press:#5fb083;
+    --amber:#f0a868;--amber-soft:#3a2e1c;
+    --violet:#8da4f5;--violet-soft:#23263a;--violet-ring:#5266eb;--violet-line:#34385a;
+    --sev-high:#ff7a90;
+    --ins:#77c599;--ins-soft:#18271f;--del:#ff7a90;--del-soft:rgba(193,67,46,.16);
+    --mark:#3f3a26;--mark-focus:#574f30;
+    --fill:rgba(180,183,200,0.08);--fill-strong:rgba(180,183,200,0.16);
+    --thumb:#272735;--input-fill:rgba(180,183,200,0.08);--on-accent:#ffffff;--on-ok:#10101a;
+    --shadow-card:0 0 2px rgba(0,0,0,.40),0 1px 4px rgba(0,0,0,.45);
+    --shadow-pop:0 1px 2px rgba(0,0,0,.45),0 8px 24px rgba(0,0,0,.55);
+    --shadow-soft:0 0 2px rgba(0,0,0,.4);--shadow:var(--shadow-pop);
+    --card-border:var(--line);--toast-bg:#272735;--toast-ink:#f4f5f9;
+  }`;
 
 export function renderReviewPage({
   title, owner = null, srcName, srcUrl, docPath = '', enginePath = 'seal', roles = [],
@@ -612,49 +660,7 @@ export function renderReviewPage({
 <link rel="icon" type="image/svg+xml" href="${FAVICON_HREF}">
 <title>${escapeHtml(title)} — Seal review</title>
 <style>${minCss(`
-  :root,:root[data-theme="light"]{
-    color-scheme:light;
-    --font-sans:'Roboto',system-ui,-apple-system,"Segoe UI","Helvetica Neue",Arial,sans-serif;
-    --font-mono:ui-monospace,"SF Mono","Roboto Mono",Menlo,Consolas,monospace;
-    --app:#f0f1f6;--paper:#ffffff;--panel:#f4f5f9;--panel-2:#fbfcfd;--panel-hover:#eceef4;
-    --line:rgba(112,115,147,0.10);--line-strong:rgba(112,115,147,0.16);
-    --ink:#1e1e2a;--ink-soft:#363644;--muted:#70707d;--faint:#9d9da8;--ink-press:#0d111c;
-    --seal:#5266eb;--seal-ink:#3e4fc9;--seal-soft:#eef0fe;--seal-line:#d2d9f4;--seal-press:#4354c8;
-    --ok:#036e43;--ok-line:#bfe3d0;--ok-soft:#e3f1ea;--ok-press:#025a37;
-    --amber:#a44200;--amber-soft:#f6ecdd;
-    --violet:#5266eb;--violet-soft:#eef0fe;--violet-ring:#b9c3ef;--violet-line:#d2d9f4;
-    --sev-high:#b3334c;
-    --ins:#036e43;--ins-soft:#e3f1ea;--del:#b3334c;--del-soft:#fbeae6;
-    --mark:#f3eccf;--mark-focus:#e9dcaf;
-    --fill:rgba(112,115,147,0.10);--fill-strong:rgba(112,115,147,0.16);
-    --thumb:#ffffff;--input-fill:#ffffff;--on-accent:#ffffff;--on-ok:#ffffff;
-    --w-read:400;--w-interact:500;--w-announce:500;
-    --r-paper:8px;--r-sm:4px;--r-md:8px;--r-lg:10px;--r-pill:9999px;
-    --ease:cubic-bezier(0.16,1,0.3,1);--t-fast:120ms;--t-base:180ms;--t-slow:260ms;--t-med:.22s;
-    --shadow-card:0 0 2px rgba(175,178,206,.56),0 1px 4px rgba(4,4,52,.10);
-    --shadow-pop:0 0 2px rgba(175,178,206,.56),0 6px 20px rgba(4,4,52,.12);
-    --shadow-soft:0 0 2px rgba(175,178,206,.5);--shadow:var(--shadow-pop);
-    --card-border:transparent;--toast-bg:#1e1e2a;--toast-ink:#ffffff;
-  }
-  :root[data-theme="dark"]{
-    color-scheme:dark;
-    --app:#10101a;--paper:#1e1e2a;--panel:#272735;--panel-2:#171721;--panel-hover:#30303f;
-    --line:rgba(180,183,200,0.12);--line-strong:rgba(180,183,200,0.20);
-    --ink:#f4f5f9;--ink-soft:#dddde5;--muted:#9d9da8;--faint:#70707d;--ink-press:#000000;
-    --seal:#8da4f5;--seal-ink:#a9bcff;--seal-soft:#23263a;--seal-line:#34385a;--seal-press:#6d86f0;
-    --ok:#77c599;--ok-line:#2a4a3a;--ok-soft:#18271f;--ok-press:#5fb083;
-    --amber:#f0a868;--amber-soft:#3a2e1c;
-    --violet:#8da4f5;--violet-soft:#23263a;--violet-ring:#5266eb;--violet-line:#34385a;
-    --sev-high:#ff7a90;
-    --ins:#77c599;--ins-soft:#18271f;--del:#ff7a90;--del-soft:rgba(193,67,46,.16);
-    --mark:#3f3a26;--mark-focus:#574f30;
-    --fill:rgba(180,183,200,0.08);--fill-strong:rgba(180,183,200,0.16);
-    --thumb:#272735;--input-fill:rgba(180,183,200,0.08);--on-accent:#ffffff;--on-ok:#10101a;
-    --shadow-card:0 0 2px rgba(0,0,0,.40),0 1px 4px rgba(0,0,0,.45);
-    --shadow-pop:0 1px 2px rgba(0,0,0,.45),0 8px 24px rgba(0,0,0,.55);
-    --shadow-soft:0 0 2px rgba(0,0,0,.4);--shadow:var(--shadow-pop);
-    --card-border:var(--line);--toast-bg:#272735;--toast-ink:#f4f5f9;
-  }
+  ${THEME_CSS}
   *{box-sizing:border-box}
   html,body{height:auto}
   body{margin:0;background:var(--app);color:var(--ink);font-family:var(--font-sans);overflow:visible;line-height:1.5;
@@ -716,7 +722,9 @@ export function renderReviewPage({
   /* ================= IDE 3-panel layout (default) =================
      Summary (sticky LEFT) · live doc (CENTER) · rail (RIGHT), all visible at once.
      Reuses the existing #docSummary / #page / .rail nodes. */
-  body.view-ide .canvas-area{justify-content:flex-start;align-items:flex-start;max-width:1480px;--ide-sumw:360px;--ide-railw:312px}
+  /* IDE mode owns the whole viewport — panels split one screen, so no centered
+     column cap; the doc panel absorbs every spare px. */
+  body.view-ide .canvas-area{justify-content:flex-start;align-items:flex-start;max-width:none;padding-left:20px;padding-right:20px;--ide-sumw:360px;--ide-railw:312px}
   body.view-ide .workspace{overflow:visible}       /* let the window scroll so the summary can pin */
   body.view-ide .pagecol{display:flex;gap:28px;width:auto;flex:1 1 auto;min-width:0;position:relative}
   body.view-ide .summary{display:block;flex:0 0 var(--ide-sumw);width:var(--ide-sumw);position:sticky;top:24px;align-self:flex-start;max-height:calc(100vh - 48px);overflow-y:auto}
@@ -771,6 +779,8 @@ export function renderReviewPage({
   body.view-ide.max-rail .rail{display:block;width:100%;max-width:760px;margin:0 auto}
   /* the rail is a fixed reading column — no maximize handle (only summary + doc expand/resize) */
   body.view-ide .rail > .ide-max,body.view-ide .rail > .ide-rz{display:none}
+  /* wide screens: let prose breathe wider than the classic 70ch column */
+  body.view-ide .page :is(p,li){max-width:85ch}
   /* ================= end IDE layout ================= */
   /* document typography */
   .page :is(h1,h2,h3,h4,p,li,td,th){font-family:var(--font-sans)}

@@ -32,15 +32,15 @@
 // Sidecar defaults to <doc-without-.md>.seal.md; override with --sidecar.
 // ============================================================================
 
-import { readFileSync, writeFileSync, existsSync, realpathSync, renameSync, appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, realpathSync, renameSync, appendFileSync, readdirSync, statSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { gzipSync } from 'node:zlib';
 import { randomBytes, createHash } from 'node:crypto';
-import { dirname, basename, relative, resolve, extname, sep } from 'node:path';
+import { dirname, basename, relative, resolve, extname, sep, join } from 'node:path';
 import { normalizeMarkdown, contentHash } from './anchor.mjs';
-import { renderReviewPage, deriveSummary, markdownBlocks } from './render-core.mjs';
+import { renderReviewPage, deriveSummary, markdownBlocks, escapeHtml, minCss, decodeEntities, THEME_CSS, SEAL_SVG, FAVICON_HREF } from './render-core.mjs';
 import { resolveMentions, notifyEnabled, dispatch as notifyDispatch, makeDigest, resolvePerson,
   sendSlack, sendTeams, sendEmail, sendEmailRich, formatEvent, extractPeople } from './notify.mjs';
 
@@ -1918,6 +1918,320 @@ function cmdDoctor() {
   console.log(c('32', `✓ ${sp} is well-formed`) + ` · ${r.comments.length} comment(s)`);
 }
 
+// ---- gallery: one local page listing every review under a directory --------
+// Mirrors the sealmd.net gallery for the local plugin: scan for *.seal.md
+// sidecars, one card per review, each card links to its doc.review.html.
+// Parsing here is LENIENT by design (unlike parseSidecar): a broken sidecar
+// is skipped with a warning, never fatal — a dashboard must not die because
+// one review is corrupt. Nothing here writes to any sidecar.
+function scanSidecars(root) {
+  const found = [];
+  const skip = new Set(['node_modules', '.git', 'dist', 'build']);
+  const walk = (dir, depth) => {
+    if (depth > 10) return;   // ponytail: fixed depth cap, no cycle detection — symlink loops are the caller's exotica
+    let entries; try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.name.startsWith('.') || skip.has(e.name)) continue;
+      const p = join(dir, e.name);
+      if (e.isDirectory()) walk(p, depth + 1);
+      else if (e.isFile() && /\.seal\.md$/i.test(e.name)) found.push(p);
+    }
+  };
+  walk(root, 0);
+  return found.sort();
+}
+function galleryEntry(sp) {
+  let text; try { text = readFileSync(sp, 'utf8'); } catch { return null; }
+  const re = /```json seal:([a-z]+)\n([\s\S]*?)\n```/g;
+  let docRec = null, state = null, open = 0, total = 0, suggestions = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    let obj; try { obj = JSON.parse(m[2]); } catch { continue; }
+    if (m[1] === 'document') docRec = obj;
+    else if (m[1] === 'state') state = obj;
+    else if (m[1] === 'comment') {
+      total++;
+      if (obj.status === 'open') open++;
+      if (obj.suggestion != null) suggestions++;
+    }
+  }
+  if (!docRec || !docRec.title) return null;
+  const html = sp.replace(/\.seal\.md$/i, '.review.html');
+  return {
+    sidecar: sp,
+    doc: sp.replace(/\.seal\.md$/i, '.md'),
+    title: decodeEntities(docRec.title), owner: docRec.owner || null, source: docRec.source || basename(sp),
+    status: (state && state.status) || 'open',
+    updated: (state && state.updated_at) || docRec.created_at || null,
+    open, total, suggestions,
+    html: existsSync(html) ? html : null,
+  };
+}
+// Prototype-faithful port of the hosted gallery board (packages/core/gallery-page.mjs
+// on sealmd.net): same header chrome, pagehead, search, section head, and list-row
+// .doc cards — local and hosted feel like one product. Hosted-only concerns
+// (auth/avatar menu, workflow tabs, stage pips, feedback widget) are dropped;
+// theme persists under the local review page's 'seal-theme' key.
+function relTime(iso, now) {
+  if (!iso) return '';
+  const then = new Date(iso).getTime();
+  if (Number.isNaN(then)) return '';
+  const s = Math.max(0, Math.floor((now - then) / 1000));
+  if (s < 45) return 'just now';
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  if (d === 1) return 'yesterday';
+  if (d < 30) return `${d}d ago`;
+  const mo = Math.floor(d / 30);
+  return mo < 12 ? `${mo}mo ago` : `${Math.floor(mo / 12)}y ago`;
+}
+const GAL_ICN = {
+  check: '<svg class="icon" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>',
+  plus: '<svg class="icon" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+  search: '<svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4-4"/></svg>',
+  sun: '<svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg>',
+  moon: '<svg class="icon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>',
+};
+function galleryBadge(e) {
+  if (e.status === 'approved') return `<span class="badge approved">${GAL_ICN.check}Approved</span>`;
+  if (e.status === 'draft' && !e.total) return '<span class="badge draft">Draft</span>';
+  return '<span class="badge review">In review</span>';
+}
+function buildGalleryPage(entries, root, outFile, { bundle = false } = {}) {
+  // realpath both sides: /tmp vs /private/tmp style symlinks otherwise yield
+  // relative links that resolve to nowhere.
+  const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+  const outDir = real(dirname(resolve(outFile)));
+  const rel = (p) => relative(outDir, real(p)).split(sep).join('/');
+  const now = Date.now();
+  const cards = entries.map((e) => {
+    const when = relTime(e.updated, now);
+    const openTxt = e.open
+      ? `${e.open} open comment${e.open === 1 ? '' : 's'}${e.suggestions ? ` · ${e.suggestions} suggestion${e.suggestions === 1 ? '' : 's'}` : ''}`
+      : 'no open comments';
+    const body = `<div class="main">
+      <div class="title">${escapeHtml(e.title)}</div>
+      <div class="meta">
+        <span class="origin">${escapeHtml(e.source)}</span>
+        ${e.owner ? `<span>· ${escapeHtml(e.owner)}</span>` : ''}
+        ${when ? `<span>· ${escapeHtml(when)}</span>` : ''}
+      </div>
+      ${e.html ? '' : `<div class="askline warn">not rendered — run: seal render --in ${escapeHtml(e.doc)}</div>`}
+    </div>
+    <div class="right">
+      ${galleryBadge(e)}
+      <span class="ptxt">${escapeHtml(openTxt)}</span>
+    </div>`;
+    const dataTitle = escapeHtml(e.title.toLowerCase());
+    if (!e.html) return `<div class="doc dead" data-title="${dataTitle}">${body}</div>`;
+    // bundle mode: the review pages ride inside this file, so a card opens an
+    // overlay iframe instead of navigating to a sibling file that won't exist
+    // wherever the bundle lands (claude.ai artifact, email attachment, …).
+    return bundle
+      ? `<a class="doc" href="#" data-doc="${e.embedIndex}" data-doc-title="${escapeHtml(e.title)}" data-title="${dataTitle}">${body}</a>`
+      : `<a class="doc" href="${escapeHtml(rel(e.html))}" data-title="${dataTitle}">${body}</a>`;
+  }).join('\n');
+  const embeds = bundle
+    ? entries.filter((e) => e.embed != null).map((e, i) =>
+        `<script type="application/json" class="embedded-doc" id="doc-${i}">${JSON.stringify(e.embed).replace(/</g, '\\u003c')}</script>`).join('\n')
+    : '';
+  const empty = `<div class="empty">No reviews found under <code>${escapeHtml(root)}</code>.<div class="empty-cta"><span>Start one with <code>seal &lt;doc.md&gt;</code> (or /sealmd in Claude Code) and it shows up here.</span></div></div>`;
+  const dirName = basename(root) || root;
+  return `<!DOCTYPE html><html lang="en" data-theme="dark"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#5266eb">
+<link rel="icon" type="image/svg+xml" href="${FAVICON_HREF}">
+<title>Seal — Documents</title>
+<script>(function(){try{var t=localStorage.getItem('seal-theme');if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
+<style>${minCss(`
+  ${THEME_CSS}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--app);color:var(--ink);line-height:1.5;letter-spacing:-.005em;-webkit-font-smoothing:antialiased;
+    font-family:var(--font-sans);transition:background var(--t-base) var(--ease),color var(--t-base) var(--ease)}
+  a{color:inherit;text-decoration:none}
+  button{font-family:inherit}
+  code{font-family:var(--font-mono)}
+  .icon{width:16px;height:16px;display:inline-block;flex-shrink:0;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle}
+  header.top{background:var(--panel-2);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:50}
+  header.top .row{display:flex;align-items:center;gap:12px;padding:8px 16px;flex-wrap:wrap}
+  .logo{display:flex;align-items:center;gap:8px;font-weight:600;font-size:16px;color:var(--ink);letter-spacing:-.01em}
+  .seal-mark{display:inline-flex;color:var(--seal)} .seal-mark svg{width:28px;height:22px;display:block}
+  .wschip{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-soft);font-weight:500;background:var(--fill);border:1px solid var(--line);padding:5px 10px;border-radius:var(--r-md);max-width:280px}
+  .wschip .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-mono);font-size:12px}
+  .spacer{flex:1}
+  .iconbtn{width:34px;height:34px;padding:0;border-radius:var(--r-md);border:1px solid var(--line);background:var(--fill);color:var(--ink-soft);display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+  .iconbtn:hover{background:var(--fill-strong)}
+  .thi{display:inline-flex;align-items:center}
+  :root[data-theme="dark"] .thi-moon{display:none}
+  :root:not([data-theme="dark"]) .thi-sun{display:none}
+  main{max-width:1180px;margin:0 auto;padding:26px 22px 80px}
+  .pagehead{display:flex;align-items:flex-end;gap:16px}
+  .pagehead h1{font-size:23px;font-weight:600;letter-spacing:-.02em;margin:0}
+  .pagehead .sub{font-size:13px;color:var(--muted);margin-top:3px}
+  .btn{border:0;border-radius:var(--r-md);padding:8px 13px;font-size:13px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:7px;transition:background var(--t-fast) var(--ease)}
+  .btn .icon{width:15px;height:15px}
+  .btn.primary{background:var(--seal);color:var(--on-accent)} .btn.primary:hover{background:var(--seal-press)}
+  .newwrap{position:relative}
+  .newpop{position:absolute;right:0;top:calc(100% + 8px);min-width:340px;background:var(--paper);border:1px solid var(--line-strong);border-radius:var(--r-md);box-shadow:var(--shadow-pop);padding:14px;z-index:80;text-align:left}
+  .np-title{font-size:13px;font-weight:600;margin-bottom:10px}
+  .np-row{display:flex;align-items:center;gap:10px;margin-bottom:8px;font-size:12.5px}
+  .np-row code{background:var(--panel);padding:3px 8px;border-radius:var(--r-sm);font-size:12px}
+  .np-k{font-size:11.5px;font-weight:600;color:var(--muted);min-width:82px}
+  .np-hint{font-size:11.5px;color:var(--muted);margin-top:10px}
+  .toolrow{display:flex;align-items:center;gap:10px;margin:20px 0 8px}
+  .search{flex:1;max-width:280px;margin-left:auto;display:flex;align-items:center;gap:7px;background:var(--input-fill);border:1px solid var(--line-strong);border-radius:var(--r-md);padding:7px 11px}
+  .search:focus-within{border-color:var(--seal)}
+  .search input{border:0;outline:0;background:transparent;color:var(--ink);font-size:13px;width:100%;font-family:inherit}
+  .search .icon{width:14px;height:14px;color:var(--muted)}
+  .section{margin-top:26px}
+  .section > .shead{display:flex;align-items:center;gap:9px;margin-bottom:12px}
+  .section .shead h2{font-size:14px;font-weight:600;letter-spacing:.01em;margin:0;color:var(--ink)}
+  .section .shead .n{font-size:12px;color:var(--muted);background:var(--fill);border-radius:var(--r-pill);padding:1px 9px;font-weight:600}
+  .section .shead .hint{font-size:12px;color:var(--muted);margin-left:auto}
+  .grid{display:grid;gap:12px}
+  .doc{position:relative;background:var(--paper);border:1px solid var(--card-border);box-shadow:var(--shadow-card);border-radius:var(--r-lg);padding:15px 17px;display:grid;grid-template-columns:1fr auto;gap:6px 18px;cursor:pointer;transition:box-shadow var(--t-fast),transform var(--t-fast)}
+  .doc:hover{box-shadow:var(--shadow-pop);transform:translateY(-1px)}
+  .doc.dead{cursor:default;opacity:.75}
+  .doc.dead:hover{transform:none;box-shadow:var(--shadow-card)}
+  .doc .main{min-width:0}
+  .doc .title{font-size:15px;font-weight:600;color:var(--ink);margin:0 0 4px;display:flex;align-items:center;gap:8px}
+  .doc .meta{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+  .origin{display:inline-flex;align-items:center;gap:4px;font-family:var(--font-mono);font-size:11px;color:var(--muted);background:var(--panel);padding:2px 7px;border-radius:var(--r-sm)}
+  .doc .right{display:flex;flex-direction:column;align-items:flex-end;justify-content:center;gap:8px;text-align:right}
+  .badge{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:600;border-radius:var(--r-pill);padding:3px 10px;white-space:nowrap;letter-spacing:.005em}
+  .badge .icon{width:12px;height:12px}
+  .badge.draft{background:var(--fill);color:var(--muted)}
+  .badge.review{background:var(--seal-soft);color:var(--seal-ink)}
+  .badge.approved{background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-line)}
+  .ptxt{font-size:11px;color:var(--muted)}
+  .askline{font-size:12px;color:var(--ink-soft);display:flex;align-items:center;gap:6px;margin-top:4px}
+  .askline.warn{color:var(--amber)}
+  .empty{text-align:center;padding:34px;color:var(--muted);font-size:13px;border:1px dashed var(--line-strong);border-radius:var(--r-lg)}
+  .empty-cta{margin-top:16px;display:flex;flex-direction:column;align-items:center;gap:8px}
+  .empty-cta span{font-size:12px;color:var(--muted);max-width:52ch}
+  .hidden{display:none !important}
+  .viewer{position:fixed;inset:0;z-index:100;background:var(--app);display:flex;flex-direction:column}
+  .viewer .vbar{display:flex;align-items:center;gap:10px;padding:8px 16px;background:var(--panel-2);border-bottom:1px solid var(--line)}
+  .viewer .vtitle{font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .viewer iframe{flex:1;border:0;width:100%}
+  .vback{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line-strong);background:var(--fill);color:var(--ink-soft);border-radius:var(--r-md);padding:6px 11px;font-size:12.5px;cursor:pointer;font-weight:500}
+  .vback:hover{background:var(--panel-hover)}
+  @media(max-width:640px){
+    main{padding:20px 14px 64px}
+    .search{max-width:none}
+    .doc{grid-template-columns:1fr}
+    .doc .right{align-items:flex-start;text-align:left;margin-top:6px;flex-direction:row;flex-wrap:wrap}
+  }
+`)}</style>
+</head><body>
+<header class="top">
+  <div class="row">
+    <span class="logo"><span class="seal-mark">${SEAL_SVG}</span> Seal</span>
+    <span class="wschip" title="${escapeHtml(root)}"><span class="t">${escapeHtml(dirName)}</span></span>
+    <div class="spacer"></div>
+    <button class="iconbtn" type="button" title="Toggle theme"
+      onclick="(function(){var r=document.documentElement;var t=r.getAttribute('data-theme')==='dark'?'light':'dark';r.setAttribute('data-theme',t);try{localStorage.setItem('seal-theme',t);}catch(e){}})()"><span class="thi thi-moon">${GAL_ICN.moon}</span><span class="thi thi-sun">${GAL_ICN.sun}</span></button>
+  </div>
+</header>
+<main>
+  <div class="pagehead">
+    <div><h1>Documents</h1><div class="sub">Local reviews under <code>${escapeHtml(root)}</code> — refresh with <code>seal gallery</code>.</div></div>
+    <div class="spacer"></div>
+    <div class="newwrap">
+      <button class="btn primary" type="button" id="newdoc" aria-haspopup="true" aria-expanded="false">${GAL_ICN.plus}New document</button>
+      <div class="newpop" id="newpop" hidden>
+        <div class="np-title">Start a review on any Markdown file</div>
+        <div class="np-row"><span class="np-k">Claude Code</span><code>/sealmd new your-doc.md</code></div>
+        <div class="np-row"><span class="np-k">CLI</span><code>seal your-doc.md</code></div>
+        <div class="np-hint">Then rerun <code>seal gallery</code> and it appears here.</div>
+      </div>
+    </div>
+  </div>
+  ${entries.length ? `<div class="toolrow"><div class="search">${GAL_ICN.search}<input id="q" type="search" placeholder="Search documents…" autocomplete="off"></div></div>` : ''}
+  <div class="section">
+    <div class="shead"><h2>All documents in ${escapeHtml(dirName)}</h2><span class="n">${entries.length}</span><span class="hint">every *.seal.md review under this folder</span></div>
+    ${entries.length ? `<div class="grid">\n${cards}\n</div>` : empty}
+  </div>
+</main>
+${embeds}
+${bundle ? `<div class="viewer" id="viewer" hidden>
+  <div class="vbar"><button class="vback" type="button" id="vback">← All documents</button><span class="vtitle" id="vtitle"></span></div>
+  <iframe id="vframe" title="Review"></iframe>
+</div>` : ''}
+<script>
+  (function(){
+    var viewer = document.getElementById('viewer');
+    if(viewer){
+      var vframe = document.getElementById('vframe'), vtitle = document.getElementById('vtitle');
+      function vclose(){ viewer.hidden = true; vframe.removeAttribute('srcdoc'); document.body.style.overflow=''; }
+      document.getElementById('vback').addEventListener('click', vclose);
+      document.addEventListener('keydown', function(e){ if(e.key === 'Escape' && !viewer.hidden) vclose(); });
+      document.addEventListener('click', function(e){
+        var card = e.target.closest('a.doc[data-doc]'); if(!card) return;
+        e.preventDefault();
+        var el = document.getElementById('doc-' + card.getAttribute('data-doc')); if(!el) return;
+        vtitle.textContent = card.getAttribute('data-doc-title') || '';
+        vframe.srcdoc = JSON.parse(el.textContent);
+        viewer.hidden = false; document.body.style.overflow='hidden';
+      });
+    }
+    var nb = document.getElementById('newdoc'), np = document.getElementById('newpop');
+    if(nb && np){
+      nb.addEventListener('click', function(e){ e.stopPropagation(); var show = np.hidden; np.hidden = !show; nb.setAttribute('aria-expanded', String(show)); });
+      document.addEventListener('click', function(e){ if(!np.hidden && !np.contains(e.target)){ np.hidden = true; nb.setAttribute('aria-expanded','false'); } });
+      document.addEventListener('keydown', function(e){ if(e.key === 'Escape' && !np.hidden){ np.hidden = true; nb.setAttribute('aria-expanded','false'); nb.focus(); } });
+    }
+    var q = document.getElementById('q');
+    if(!q) return;
+    q.addEventListener('input', function(){
+      var term = q.value.trim().toLowerCase();
+      [].forEach.call(document.querySelectorAll('.doc'), function(d){
+        d.classList.toggle('hidden', term && (d.getAttribute('data-title')||'').indexOf(term)<0);
+      });
+    });
+  })();
+</script>
+</body></html>`;
+}
+function cmdGallery() {
+  const pos = process.argv[3] && !process.argv[3].startsWith('-') ? process.argv[3] : null;
+  const root = resolve(pos || '.');
+  try { if (!statSync(root).isDirectory()) die(`not a directory: ${root}`); }
+  catch { die(`not a directory: ${root}`); }
+  const entries = [];
+  for (const sp of scanSidecars(root)) {
+    const e = galleryEntry(sp);
+    if (e) entries.push(e);
+    else console.error(`seal: skipping unreadable sidecar ${sp}`);
+  }
+  entries.sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
+  const bundle = flag('bundle');
+  if (bundle) {
+    let i = 0;
+    for (const e of entries) {
+      if (!e.html) continue;
+      try { e.embed = readFileSync(e.html, 'utf8'); e.embedIndex = i++; }
+      catch { e.html = null; }
+    }
+  }
+  // default name ends in .review.html so init's *.review.html gitignore rule covers it
+  const outFile = arg('out') || join(root, bundle ? 'gallery.bundle.review.html' : 'gallery.review.html');
+  const page = buildGalleryPage(entries, root, outFile, { bundle });
+  writeFileSync(outFile, page, 'utf8');
+  const res = { ok: true, action: 'gallery', docs: entries.length, rendered: entries.filter((e) => e.html).length, out: outFile };
+  if (bundle) {
+    res.bundle = true;
+    res.bytes = Buffer.byteLength(page);
+    // claude.ai artifacts reject pages over 16 MiB — warn before the publish fails
+    if (res.bytes > 15 * 1024 * 1024) console.error(`seal: bundle is ${(res.bytes / 1048576).toFixed(1)} MiB — over ~16 MiB it can't be published as a claude.ai artifact`);
+  }
+  out(res);
+  maybeOpen(outFile);
+}
+
 // ===========================================================================
 const USAGE = `seal-review — fully local, two-file document review (doc.md + doc.seal.md).
 
@@ -1931,6 +2245,9 @@ Everyday:
   accept    apply a suggestion into the doc   --id ID
   resolve   --id ID   (alias: dismiss)      reopen --id ID
   status    comments + anchors      [--json]
+  gallery   one page listing every review under a directory  [dir] [--out f.html] [--open]
+            --bundle embeds the review pages INTO the gallery (one portable file:
+            cards open in an overlay — works as a claude.ai artifact, attachment, …)
 
 Sharing:
   commit    stage + commit the review (doc + .seal.md + summaries) to git  [-m "msg"] [--push]
@@ -1981,6 +2298,7 @@ const COMMAND_FLAGS = {
   reopen: { value: ['id', ...RENDER_V], bool: RENDER_B },
   accept: { value: ['id', ...RENDER_V], bool: RENDER_B },
   render: { value: RENDER_V, bool: RENDER_B },
+  gallery: { value: ['out'], bool: ['open', 'bundle'] },
   summary: { value: ['role', 'file', 'json', ...RENDER_V], bool: RENDER_B },
   pending: { value: [], bool: ['json'] },
   commit: { value: ['message', 'm'], bool: ['push'] },
@@ -2040,6 +2358,7 @@ function run() {
       case 'reopen': cmdSetStatus('open'); break;
       case 'accept': cmdAccept(); break;
       case 'render': cmdRender(); break;
+      case 'gallery': cmdGallery(); break;
       case 'serve': cmdServe(); break;
       case 'summary': cmdSummary(); break;
       case 'pending': cmdPending(); break;
