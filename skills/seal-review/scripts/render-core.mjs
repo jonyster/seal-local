@@ -1922,7 +1922,8 @@ function renderShare(){
       if(!j.ok){if(j.code==='no_token'){connectUI();return;}fail(j.error||'share failed');return;}
       if(j.url){showLink(j);return;}
       if(j.needs_consent){
-        row.innerHTML='<p class="consent" style="font-size:12px">'+escapeText(j.notice)+'</p>'+
+        // the notice's CTA sentence is for the CLI; here the button IS the CTA
+        row.innerHTML='<p class="consent" style="font-size:12px">'+escapeText((j.notice||'').replace(/\\s*Re-run with --confirm[^.]*\\./,''))+'</p>'+
           '<button class="btn primary tiny" id="shareLinkYes">I understand — get link</button>';
         document.getElementById('shareLinkYes').onclick=async()=>{
           const y=document.getElementById('shareLinkYes');y.textContent='Uploading…';y.disabled=true;

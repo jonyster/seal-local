@@ -944,7 +944,7 @@ async function coreShare(doc, { confirm = false, title: wantedTitle = null } = {
   // One-time notice, then silent (the consent model the user chose).
   if (!consented && !confirm) {
     return { ok: true, action: 'share', needs_consent: true, doc: basename(doc), host: base,
-      notice: `Sharing uploads "${basename(doc)}" to ${base} and mints a public, read-only link — anyone with the link can view it, it may be cached or indexed, and it expires after about two weeks. Aside from any Slack/Teams/email notifications you've set up, this is the only thing sealmd sends off your machine, and it uploads the document body only — your local comments are not part of this upload. Re-run with --confirm to proceed. After this, re-sharing this doc is silent.` };
+      notice: `Sharing uploads the document body of "${basename(doc)}" — never your local comments — to ${base} and mints a public, read-only link (viewable by anyone, may be cached or indexed, expires in about two weeks). Re-run with --confirm to proceed.` };
   }
 
   const token = process.env.SEAL_API_TOKEN || storedToken();

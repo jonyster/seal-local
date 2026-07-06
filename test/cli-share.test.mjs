@@ -33,7 +33,9 @@ test('first share returns a one-time notice and uploads nothing', () => {
   assert.equal(r.json.needs_consent, true);
   assert.match(r.json.notice, /public, read-only link/);
   assert.match(r.json.notice, /about two weeks/);
-  assert.match(r.json.notice, /Slack\/Teams\/email/, 'notice does not over-promise about notify egress');
+  assert.match(r.json.notice, /never your local comments/, 'body-only claim stays');
+  assert.doesNotMatch(r.json.notice, /only thing/, 'no egress-exclusivity claim (Slack/Teams/email would contradict it)');
+  assert.equal((r.json.notice.match(/Re-run with --confirm/g) || []).length, 1, 'exactly one CTA');
   assert.equal(ws.exists('doc.seal.share.json'), false, 'no share state written before consent');
   ws.cleanup();
 });
