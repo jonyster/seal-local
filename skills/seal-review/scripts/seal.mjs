@@ -1023,17 +1023,36 @@ function generateRoleSummary(doc, role) {
   const md = readDoc(doc);
   const heads = markdownBlocks(md).filter((b) => /^h[1-6]$/.test(b.tag))
     .map((b) => ({ src: b.blk, text: b.text.slice(0, 120) }));
+  // Is "role" actually a PERSON the review knows about? (people directory =
+  // git authors + doc-scraped + curated people.json). If so, tailor to the
+  // person, and let claude pull whatever else it knows about them from the
+  // project's own context (CLAUDE.md / memory — loaded because we run the CLI
+  // in the doc's directory).
+  let person = null;
+  try {
+    const ppl = readPeople(doc);
+    const hit = Object.keys(ppl).find((k) => !k.startsWith('_') && k.toLowerCase() === role.toLowerCase());
+    if (hit) person = { name: hit, ...ppl[hit] };
+  } catch {}
+  const who = person
+    ? [`This summary is for a specific PERSON, not a generic role: ${person.name}` +
+       (person.role ? ` (role: ${person.role})` : '') + (person.email ? ` <${person.email}>` : '') + '.',
+       'Use everything you know about this person from the project context available to you (CLAUDE.md, memory files, this repo) — their role, responsibilities, concerns, past feedback — and write the summary for THEM: their decisions, their risks, in their terms. Do not invent facts about them; where you know nothing, fall back to what their role implies.']
+    : [`Write it for the reviewer role: "${role}".`];
   const prompt = [
-    `Write a role-tailored review summary of the document below for the reviewer role: "${role}".`,
+    'Write a tailored review summary of the document below.',
+    ...who,
     'Return ONLY one JSON object — no markdown fences, no prose before or after — with exactly these fields:',
     '{"lead":"...","key_decisions":[{"label":"...","value":"...","src":"blk-N"}],"relevant_sections":[{"section":"...","detail":"...","src":"blk-N"}],"needs_attention":["..."]}',
-    'Rules: lead opens with the decision THIS role must make; key_decisions >= 3 (label = the decision, value = the substance, not a heading restatement); relevant_sections 3-6, each naming a real section and one line on what it means for this role; needs_attention >= 2 concrete open questions for this role.',
+    'Rules: lead opens with the decision THIS reader must make; key_decisions >= 3 (label = the decision, value = the substance, not a heading restatement); relevant_sections 3-6, each naming a real section and one line on what it means for this reader; needs_attention >= 2 concrete open questions for this reader.',
     'src must be one of the block ids below — never invent one; omit src when no section fits.',
     'BLOCKS: ' + JSON.stringify(heads),
     'DOCUMENT:', md,
   ].join('\n');
   return new Promise((resolve, reject) => {
-    execFile('claude', ['-p', prompt], { timeout: 240000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout) => {
+    // cwd = doc's directory so the claude CLI loads THAT project's CLAUDE.md and
+    // memory — this is where the person knowledge comes from.
+    execFile('claude', ['-p', prompt], { cwd: dirname(doc), timeout: 240000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout) => {
       if (err) {
         return reject(new Error(err.code === 'ENOENT'
           ? 'claude CLI not found on PATH — paste the /sealmd:seal-role command into your AI session instead'
