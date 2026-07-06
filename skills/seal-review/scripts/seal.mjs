@@ -2045,7 +2045,10 @@ function buildGalleryPage(entries, root, outFile, { bundle = false } = {}) {
 <meta name="theme-color" content="#5266eb">
 <link rel="icon" type="image/svg+xml" href="${FAVICON_HREF}">
 <title>Seal — Documents</title>
-<script>(function(){try{var t=localStorage.getItem('seal-theme');if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
+<script>(function(){var t='dark';try{t=localStorage.getItem('seal-theme')||t;}catch(e){}
+// set via JS, not only the <html> attribute: hosts that re-wrap this page in
+// their own skeleton (claude.ai artifacts) drop attributes on the outer <html>
+document.documentElement.setAttribute('data-theme',t);})();</script>
 <style>${minCss(`
   ${THEME_CSS}
   *{box-sizing:border-box}
