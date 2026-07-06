@@ -197,6 +197,17 @@ A portable HTML file (`seal render`) sends **nothing of yours** — its only fet
 
 ---
 
+## Agent access (MCP)
+
+`seal mcp` prints ready-to-paste MCP client config for both backends — same tool names, so an agent works unchanged against either:
+
+- **Local** (always available, fully offline): a zero-dep stdio server over your `doc.md`/`doc.seal.md` files — `claude mcp add sealmd-local -- node <plugin>/skills/seal-review/scripts/mcp.mjs`, scoped by `SEAL_ROOT`.
+- **Hosted** (shown once a token is connected — Share → *Connect sealmd.net account* in the live page, or `SEAL_API_TOKEN`): `https://www.sealmd.net/api/mcp`.
+
+Neither backend has an approval tool — sign-off stays human (GitHub PR locally; verified session on sealmd.net).
+
+---
+
 ## Roadmap
 
 Fuzzy anchor relocation · `seal watch` auto-refresh · committed-HTML mode · git-provenance / signed-commit identity. *(Unshipped — not available yet.)*

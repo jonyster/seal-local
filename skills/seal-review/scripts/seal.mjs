@@ -34,7 +34,7 @@
 
 import { readFileSync, writeFileSync, existsSync, realpathSync, renameSync, appendFileSync, readdirSync, statSync, mkdirSync, chmodSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { gzipSync } from 'node:zlib';
@@ -1026,26 +1026,39 @@ async function cmdShare() {
   if (!r.needs_consent) process.exit(0); // fetch's keepalive socket would otherwise hold the event loop open
 }
 
-// `seal mcp` — wire an MCP client to the hosted sealmd.net agent API using the
-// token the browser-connect flow stored (or SEAL_API_TOKEN). The connect flow
-// never shows the token, so without this a user would have to re-mint one by
-// hand just to set up MCP. Prints ready-to-paste configs; --json for machines.
+// `seal mcp` — wire an MCP client to seal. Always prints the LOCAL stdio server
+// (mcp.mjs next to this file — file-based reviews, no account needed); adds the
+// hosted sealmd.net config when a token exists (browser-connect store or
+// SEAL_API_TOKEN — the connect flow never shows the token, so without this a
+// user would have to re-mint one by hand). --json for machines.
 function cmdMcp() {
   const base = (process.env.SEAL_API_BASE || 'https://www.sealmd.net').replace(/\/$/, '');
   const token = process.env.SEAL_API_TOKEN || storedToken();
-  if (!token) die('no API token yet — open a live review and use Share → "Connect sealmd.net account", or mint one at ' + base + '/settings/tokens and set SEAL_API_TOKEN (or save it to ' + tokenFilePath() + '), then retry');
+  const mcpPath = join(dirname(fileURLToPath(import.meta.url)), 'mcp.mjs');
   const endpoint = base + '/api/mcp';
-  const auth = 'Bearer ' + token;
+  const auth = token ? 'Bearer ' + token : null;
   if (flag('json')) {
-    console.log(JSON.stringify({ ok: true, action: 'mcp', endpoint, mcpServers: { seal: { url: endpoint, headers: { Authorization: auth } } } }, null, 2));
+    console.log(JSON.stringify({
+      ok: true, action: 'mcp',
+      local: { mcpServers: { 'sealmd-local': { command: 'node', args: [mcpPath] } } },
+      hosted: token ? { endpoint, mcpServers: { seal: { url: endpoint, headers: { Authorization: auth } } } } : null,
+    }, null, 2));
     return;
   }
-  console.log('seal MCP — hosted agent access (' + endpoint + ')\n');
-  console.log('Claude Code:\n  claude mcp add --transport http seal ' + endpoint + ' --header "Authorization: ' + auth + '"\n');
-  console.log('Cursor (~/.cursor/mcp.json):\n' + JSON.stringify({ mcpServers: { seal: { url: endpoint, headers: { Authorization: auth } } } }, null, 2) + '\n');
-  // Windsurf needs serverUrl, not url — the combined snippet silently fails there
-  console.log('Windsurf (~/.codeium/windsurf/mcp_config.json):\n' + JSON.stringify({ mcpServers: { seal: { serverUrl: endpoint, headers: { Authorization: auth } } } }, null, 2) + '\n');
-  console.log('The connect-flow token covers the standard loop (read / publish / comment). Tokens can never approve.');
+  console.log('seal MCP — two servers, same tool names (agents work unchanged against either):\n');
+  console.log('Local (this machine, doc.md files, no account):');
+  console.log('  claude mcp add sealmd-local -- node ' + mcpPath);
+  console.log('  (scope which docs it sees with SEAL_ROOT=<dir>; defaults to the cwd)\n');
+  if (token) {
+    console.log('Hosted (' + endpoint + '):');
+    console.log('  Claude Code:\n    claude mcp add --transport http seal ' + endpoint + ' --header "Authorization: ' + auth + '"\n');
+    console.log('  Cursor (~/.cursor/mcp.json):\n' + JSON.stringify({ mcpServers: { seal: { url: endpoint, headers: { Authorization: auth } } } }, null, 2) + '\n');
+    // Windsurf needs serverUrl, not url — the combined snippet silently fails there
+    console.log('  Windsurf (~/.codeium/windsurf/mcp_config.json):\n' + JSON.stringify({ mcpServers: { seal: { serverUrl: endpoint, headers: { Authorization: auth } } } }, null, 2) + '\n');
+    console.log('The connect-flow token covers the standard loop (read / publish / comment). Tokens can never approve.');
+  } else {
+    console.log('Hosted (' + endpoint + '): no token yet — open a live review and use Share → "Connect sealmd.net account", or mint one at ' + base + '/settings/tokens, then re-run seal mcp.');
+  }
 }
 
 // List every top-level block with its blk-N id, so a summary author can cite the
@@ -1683,7 +1696,11 @@ function cmdServe() {
         emitEvent({ type: 'connected', doc, hint: 'sealmd.net account connected — hosted share links now work without SEAL_API_TOKEN' });
         return Jc(200, { ok: true });
       }
-      if (!originOk(req) || (sfs && sfs !== 'same-origin' && sfs !== 'none')) return J(res, 403, { ok: false, error: 'cross-site request blocked' });
+      // `same-site` is allowed: the gallery hub 302s from its port to this one, and
+      // ports don't count toward "site" — so hub→doc navigation arrives as same-site.
+      // Only another loopback-served page can produce it (a hostile INTERNET page is
+      // always cross-site), and mutations still require the session token.
+      if (!originOk(req) || (sfs && sfs !== 'same-origin' && sfs !== 'same-site' && sfs !== 'none')) return J(res, 403, { ok: false, error: 'cross-site request blocked' });
       if (req.method !== 'GET' && req.headers['x-seal-token'] !== SESSION_TOKEN) return J(res, 403, { ok: false, error: 'missing or invalid session token' });
       if (req.method === 'GET' && url.pathname === '/') {
         const { r } = loadSidecar(doc);
@@ -2457,8 +2474,9 @@ Sharing:
             first run prints a one-time notice; re-run with --confirm; then silent
             [--confirm] [--title T]  (token: Share → Connect in the live page,
             or SEAL_API_TOKEN from sealmd.net/settings/tokens)
-  mcp       print ready-to-paste MCP client config (Claude Code / Cursor / Windsurf)
-            for the hosted agent API, using the connected token  [--json]
+  mcp       print ready-to-paste MCP client config: the LOCAL stdio server
+            (mcp.mjs, file-based reviews, no account) always; the hosted agent
+            API too when a token is connected  [--json]
   pr        open/reuse a GitHub PR for the review + mirror the comments onto it
   pull      pull NEW comments from the PR back into the review  [--pr URL]
   summary   write a role-tailored summary  --role "Label" [--file j.json | --json '…' | stdin]

@@ -15,16 +15,19 @@ function withTokenFile(fn) {
   try { return fn(file); } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-test('mcp without any token fails loud with connect + mint guidance', () => {
+test('mcp without any token still prints the local server + hosted guidance', () => {
   const r = runSeal(['mcp'], { env: { SEAL_API_TOKEN: '' } });
-  assert.notEqual(r.code, 0);
-  assert.match(r.stderr, /Connect sealmd\.net account/);
-  assert.match(r.stderr, /settings\/tokens/);
+  assert.equal(r.code, 0);
+  assert.match(r.stdout, /claude mcp add sealmd-local -- node .*mcp\.mjs/);
+  assert.match(r.stdout, /SEAL_ROOT/);
+  assert.match(r.stdout, /Connect sealmd\.net account/);
+  assert.doesNotMatch(r.stdout, /Bearer/);
 });
 
-test('mcp prints Claude Code / Cursor / Windsurf configs from the stored token', () => withTokenFile((file) => {
+test('mcp prints local + Claude Code / Cursor / Windsurf hosted configs from the stored token', () => withTokenFile((file) => {
   const r = runSeal(['mcp'], { env: { SEAL_API_TOKEN: '', SEAL_TOKEN_FILE: file } });
   assert.equal(r.code, 0);
+  assert.match(r.stdout, /claude mcp add sealmd-local -- node .*mcp\.mjs/);
   assert.match(r.stdout, /claude mcp add --transport http seal https:\/\/www\.sealmd\.net\/api\/mcp/);
   assert.match(r.stdout, new RegExp('Bearer ' + TOK));
   assert.match(r.stdout, /"url": "https:\/\/www\.sealmd\.net\/api\/mcp"/);   // Cursor
@@ -36,10 +39,19 @@ test('mcp --json emits parseable config and respects SEAL_API_BASE', () => withT
   const r = runSeal(['mcp', '--json'], { env: { SEAL_API_TOKEN: '', SEAL_TOKEN_FILE: file, SEAL_API_BASE: 'https://staging.example.com/' } });
   assert.equal(r.code, 0);
   const j = JSON.parse(r.stdout);
-  assert.equal(j.endpoint, 'https://staging.example.com/api/mcp');
-  assert.equal(j.mcpServers.seal.url, 'https://staging.example.com/api/mcp');
-  assert.equal(j.mcpServers.seal.headers.Authorization, 'Bearer ' + TOK);
+  assert.match(j.local.mcpServers['sealmd-local'].args[0], /mcp\.mjs$/);
+  assert.equal(j.hosted.endpoint, 'https://staging.example.com/api/mcp');
+  assert.equal(j.hosted.mcpServers.seal.url, 'https://staging.example.com/api/mcp');
+  assert.equal(j.hosted.mcpServers.seal.headers.Authorization, 'Bearer ' + TOK);
 }));
+
+test('mcp --json without a token has hosted: null but a usable local block', () => {
+  const r = runSeal(['mcp', '--json'], { env: { SEAL_API_TOKEN: '' } });
+  assert.equal(r.code, 0);
+  const j = JSON.parse(r.stdout);
+  assert.equal(j.hosted, null);
+  assert.equal(j.local.mcpServers['sealmd-local'].command, 'node');
+});
 
 test('env SEAL_API_TOKEN wins over the stored token', () => withTokenFile((file) => {
   const r = runSeal(['mcp', '--json'], { env: { SEAL_API_TOKEN: 'seal_sk_envwins_' + 'e'.repeat(16), SEAL_TOKEN_FILE: file } });
