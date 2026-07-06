@@ -382,6 +382,28 @@ function minimalOpts(overrides = {}) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// IDE 3-panel shell — the default layout (parity with packages/core/review-page.mjs)
+// ---------------------------------------------------------------------------
+test('renderReviewPage defaults to the IDE 3-panel shell: summary + doc + rail in one page', () => {
+  const html = renderReviewPage(minimalOpts());
+  assert.match(html, /<body class="[^"]*\bview-ide\b/, 'body defaults to view-ide');
+  assert.ok(html.includes('class="summary" id="docSummary"'), 'summary panel present');
+  assert.ok(html.includes('class="page" id="page"'), 'doc panel present');
+  assert.ok(html.includes('<aside class="rail">'), 'comments/brief rail present');
+  // panels replace the tabs as primary nav: view tabs are hidden under the IDE shell
+  assert.ok(html.includes('body.view-ide #viewSeg{display:none}'), 'Summary|Full-doc tabs hidden in IDE layout');
+});
+
+test('IDE shell ships panel toggles, per-panel maximize, resize splitter and the classic fallback', () => {
+  const html = renderReviewPage(minimalOpts());
+  assert.ok(html.includes('id="tgSummary"'), 'summary panel show/hide toggle');
+  assert.ok(html.includes('id="tgRail"'), 'rail panel show/hide toggle');
+  assert.ok(html.includes('data-max="summary"') && html.includes('data-max="doc"'), 'maximize buttons on summary + doc panels');
+  assert.ok(html.includes('data-rz="sum"'), 'summary/doc drag-resize splitter');
+  assert.ok(html.includes("searchParams.get('layout')==='classic'"), '?layout=classic single-column escape hatch');
+});
+
 test('renderReviewPage returns a self-contained HTML document', () => {
   const html = renderReviewPage(minimalOpts());
   assert.ok(typeof html === 'string' && html.length > 1000);

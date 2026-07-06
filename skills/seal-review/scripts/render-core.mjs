@@ -1248,6 +1248,11 @@ document.getElementById('themeBtn').onclick=()=>{const n=root.getAttribute('data
 var body=document.body, page=document.getElementById('page'),
     cardsEl=document.getElementById('cards'), workspace=document.getElementById('workspace');
 
+// ---- ?layout=classic — single-column fallback (hosted parity). Drops the IDE
+// 3-panel shell and brings the Summary | Full-doc tabs back as the primary nav
+// (#viewSeg is only hidden under body.view-ide; setView() drives it as before).
+try{if(new URL(location.href).searchParams.get('layout')==='classic'){body.classList.remove('view-ide');body.classList.add('view-summary');}}catch(e){}
+
 // ---- view toggle (persist so post-save reload doesn't jump to Summary) ----
 function setView(v){
   // In the IDE 3-panel layout the summary + doc are BOTH always visible, so a view
@@ -1830,6 +1835,10 @@ function renderShare(){
     html+='<div class="opt"><b>📄 Self-contained file</b><p>This page is already the file — send it yourself. Run <code>seal serve</code> for a live link where reviewers comment.</p></div>';
   }
   if(!isServe)html+='<div class="opt"><b>🔗 Live + writable</b><p>Run <code>seal serve</code> for a local link where reviewers comment.</p></div>';
+  // Public read-only link (seal share) — runs in the terminal, not here: the upload
+  // is consent-gated + token-gated and the one path that leaves the machine.
+  html+='<div class="opt"><b>🔗 Public read-only link</b><p>Uploads the doc body to sealmd.net and mints a public read-only link (~2 weeks). Needs <code>SEAL_API_TOKEN</code>. Run in your terminal or ask your agent:</p>'+
+    '<div class="sharebtns"><code class="pastecmd">seal share</code><button class="btn ghost tiny" data-copycmd="seal share">Copy</button></div></div>';
   html+='<div class="opt"><b>🌐 Shared link + verified identity</b><p>One link, anywhere, any device — reviewers sign in once and every approval is bound to a verified identity. No install, full audit trail. Publish with <code>seal publish</code> → <a href="https://sealmd.net" target="_blank" rel="noopener">sealmd.net</a>.</p></div>';
   b.innerHTML=html;
   const prGo=document.getElementById('prGo');
