@@ -54,6 +54,24 @@ test('gallery skips a corrupt sidecar and an out-of-tree --out still links relat
   } finally { ws.cleanup(); }
 });
 
+test('gallery --bundle embeds review pages and drops file links', () => {
+  const ws = initWorkspace();
+  try {
+    const c = runSeal(['comment', '--in', ws.doc, '--author', 'QA', '--body', 'bundle me'], { cwd: ws.dir });
+    assert.equal(c.code, 0, c.stderr);
+    const g = runSeal(['gallery', ws.dir, '--bundle'], { cwd: ws.dir });
+    assert.equal(g.code, 0, g.stderr);
+    assert.equal(g.json.bundle, true);
+    assert.ok(g.json.bytes > 0);
+    const html = readFileSync(join(ws.dir, 'gallery.bundle.review.html'), 'utf8');
+    assert.match(html, /class="embedded-doc" id="doc-0"/, 'review page embedded as JSON script');
+    assert.match(html, /data-doc="0"/, 'card wired to embedded doc');
+    assert.match(html, /id="viewer"/, 'overlay viewer present');
+    assert.doesNotMatch(html, /href="doc\.review\.html"/, 'no sibling-file links in bundle');
+    assert.ok(html.includes(JSON.stringify('bundle me').slice(1, -1)), 'comment body travels inside the bundle');
+  } finally { ws.cleanup(); }
+});
+
 test('gallery on an empty directory renders the empty state', () => {
   const ws = initWorkspace();
   try {

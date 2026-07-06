@@ -2000,7 +2000,7 @@ function galleryBadge(e) {
   if (e.status === 'draft' && !e.total) return '<span class="badge draft">Draft</span>';
   return '<span class="badge review">In review</span>';
 }
-function buildGalleryPage(entries, root, outFile) {
+function buildGalleryPage(entries, root, outFile, { bundle = false } = {}) {
   // realpath both sides: /tmp vs /private/tmp style symlinks otherwise yield
   // relative links that resolve to nowhere.
   const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
@@ -2026,10 +2026,18 @@ function buildGalleryPage(entries, root, outFile) {
       <span class="ptxt">${escapeHtml(openTxt)}</span>
     </div>`;
     const dataTitle = escapeHtml(e.title.toLowerCase());
-    return e.html
-      ? `<a class="doc" href="${escapeHtml(rel(e.html))}" data-title="${dataTitle}">${body}</a>`
-      : `<div class="doc dead" data-title="${dataTitle}">${body}</div>`;
+    if (!e.html) return `<div class="doc dead" data-title="${dataTitle}">${body}</div>`;
+    // bundle mode: the review pages ride inside this file, so a card opens an
+    // overlay iframe instead of navigating to a sibling file that won't exist
+    // wherever the bundle lands (claude.ai artifact, email attachment, …).
+    return bundle
+      ? `<a class="doc" href="#" data-doc="${e.embedIndex}" data-doc-title="${escapeHtml(e.title)}" data-title="${dataTitle}">${body}</a>`
+      : `<a class="doc" href="${escapeHtml(rel(e.html))}" data-title="${dataTitle}">${body}</a>`;
   }).join('\n');
+  const embeds = bundle
+    ? entries.filter((e) => e.embed != null).map((e, i) =>
+        `<script type="application/json" class="embedded-doc" id="doc-${i}">${JSON.stringify(e.embed).replace(/</g, '\\u003c')}</script>`).join('\n')
+    : '';
   const empty = `<div class="empty">No reviews found under <code>${escapeHtml(root)}</code>.<div class="empty-cta"><span>Start one with <code>seal &lt;doc.md&gt;</code> (or /sealmd in Claude Code) and it shows up here.</span></div></div>`;
   const dirName = basename(root) || root;
   return `<!DOCTYPE html><html lang="en" data-theme="dark"><head>
@@ -2105,6 +2113,12 @@ function buildGalleryPage(entries, root, outFile) {
   .empty-cta{margin-top:16px;display:flex;flex-direction:column;align-items:center;gap:8px}
   .empty-cta span{font-size:12px;color:var(--muted);max-width:52ch}
   .hidden{display:none !important}
+  .viewer{position:fixed;inset:0;z-index:100;background:var(--app);display:flex;flex-direction:column}
+  .viewer .vbar{display:flex;align-items:center;gap:10px;padding:8px 16px;background:var(--panel-2);border-bottom:1px solid var(--line)}
+  .viewer .vtitle{font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .viewer iframe{flex:1;border:0;width:100%}
+  .vback{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line-strong);background:var(--fill);color:var(--ink-soft);border-radius:var(--r-md);padding:6px 11px;font-size:12.5px;cursor:pointer;font-weight:500}
+  .vback:hover{background:var(--panel-hover)}
   @media(max-width:640px){
     main{padding:20px 14px 64px}
     .search{max-width:none}
@@ -2142,8 +2156,28 @@ function buildGalleryPage(entries, root, outFile) {
     ${entries.length ? `<div class="grid">\n${cards}\n</div>` : empty}
   </div>
 </main>
+${embeds}
+${bundle ? `<div class="viewer" id="viewer" hidden>
+  <div class="vbar"><button class="vback" type="button" id="vback">← All documents</button><span class="vtitle" id="vtitle"></span></div>
+  <iframe id="vframe" title="Review"></iframe>
+</div>` : ''}
 <script>
   (function(){
+    var viewer = document.getElementById('viewer');
+    if(viewer){
+      var vframe = document.getElementById('vframe'), vtitle = document.getElementById('vtitle');
+      function vclose(){ viewer.hidden = true; vframe.removeAttribute('srcdoc'); document.body.style.overflow=''; }
+      document.getElementById('vback').addEventListener('click', vclose);
+      document.addEventListener('keydown', function(e){ if(e.key === 'Escape' && !viewer.hidden) vclose(); });
+      document.addEventListener('click', function(e){
+        var card = e.target.closest('a.doc[data-doc]'); if(!card) return;
+        e.preventDefault();
+        var el = document.getElementById('doc-' + card.getAttribute('data-doc')); if(!el) return;
+        vtitle.textContent = card.getAttribute('data-doc-title') || '';
+        vframe.srcdoc = JSON.parse(el.textContent);
+        viewer.hidden = false; document.body.style.overflow='hidden';
+      });
+    }
     var nb = document.getElementById('newdoc'), np = document.getElementById('newpop');
     if(nb && np){
       nb.addEventListener('click', function(e){ e.stopPropagation(); var show = np.hidden; np.hidden = !show; nb.setAttribute('aria-expanded', String(show)); });
@@ -2174,10 +2208,27 @@ function cmdGallery() {
     else console.error(`seal: skipping unreadable sidecar ${sp}`);
   }
   entries.sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
+  const bundle = flag('bundle');
+  if (bundle) {
+    let i = 0;
+    for (const e of entries) {
+      if (!e.html) continue;
+      try { e.embed = readFileSync(e.html, 'utf8'); e.embedIndex = i++; }
+      catch { e.html = null; }
+    }
+  }
   // default name ends in .review.html so init's *.review.html gitignore rule covers it
-  const outFile = arg('out') || join(root, 'gallery.review.html');
-  writeFileSync(outFile, buildGalleryPage(entries, root, outFile), 'utf8');
-  out({ ok: true, action: 'gallery', docs: entries.length, rendered: entries.filter((e) => e.html).length, out: outFile });
+  const outFile = arg('out') || join(root, bundle ? 'gallery.bundle.review.html' : 'gallery.review.html');
+  const page = buildGalleryPage(entries, root, outFile, { bundle });
+  writeFileSync(outFile, page, 'utf8');
+  const res = { ok: true, action: 'gallery', docs: entries.length, rendered: entries.filter((e) => e.html).length, out: outFile };
+  if (bundle) {
+    res.bundle = true;
+    res.bytes = Buffer.byteLength(page);
+    // claude.ai artifacts reject pages over 16 MiB — warn before the publish fails
+    if (res.bytes > 15 * 1024 * 1024) console.error(`seal: bundle is ${(res.bytes / 1048576).toFixed(1)} MiB — over ~16 MiB it can't be published as a claude.ai artifact`);
+  }
+  out(res);
   maybeOpen(outFile);
 }
 
@@ -2195,6 +2246,8 @@ Everyday:
   resolve   --id ID   (alias: dismiss)      reopen --id ID
   status    comments + anchors      [--json]
   gallery   one page listing every review under a directory  [dir] [--out f.html] [--open]
+            --bundle embeds the review pages INTO the gallery (one portable file:
+            cards open in an overlay — works as a claude.ai artifact, attachment, …)
 
 Sharing:
   commit    stage + commit the review (doc + .seal.md + summaries) to git  [-m "msg"] [--push]
@@ -2245,7 +2298,7 @@ const COMMAND_FLAGS = {
   reopen: { value: ['id', ...RENDER_V], bool: RENDER_B },
   accept: { value: ['id', ...RENDER_V], bool: RENDER_B },
   render: { value: RENDER_V, bool: RENDER_B },
-  gallery: { value: ['out'], bool: ['open'] },
+  gallery: { value: ['out'], bool: ['open', 'bundle'] },
   summary: { value: ['role', 'file', 'json', ...RENDER_V], bool: RENDER_B },
   pending: { value: [], bool: ['json'] },
   commit: { value: ['message', 'm'], bool: ['push'] },
