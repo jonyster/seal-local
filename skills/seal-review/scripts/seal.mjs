@@ -34,7 +34,7 @@
 
 import { readFileSync, writeFileSync, existsSync, realpathSync, renameSync, appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { gzipSync } from 'node:zlib';
 import { randomBytes, createHash } from 'node:crypto';
@@ -878,9 +878,11 @@ function cmdHash() { out({ ok: true, action: 'hash', content_hash: liveHash(docP
 // plugin's trust boundary, and the token still gates the actual upload.
 function shareStatePath(doc) { return doc.replace(/\.md$/i, '') + '.seal.share.json'; }
 
-async function cmdShare() {
-  const doc = docPath();
-  if (!existsSync(doc)) die(`doc not found: ${doc}`); // fail fast before showing the consent notice
+// Core share flow, callable from the CLI (cmdShare) AND the serve page
+// (/api/share). Returns a result object; throws Error on failure (the CLI
+// wrapper die()s, the serve route JSONs the message back to the dialog).
+async function coreShare(doc, { confirm = false, title: wantedTitle = null } = {}) {
+  if (!existsSync(doc)) throw new Error(`doc not found: ${doc}`); // fail fast before showing the consent notice
   const statePath = shareStatePath(doc);
   // Distinguish "never shared" (absent) from "corrupt state" — the latter silently
   // loses the consent flag, source-name lock, and saved link, so say so.
@@ -899,29 +901,26 @@ async function cmdShare() {
   const base = (process.env.SEAL_API_BASE || 'https://www.sealmd.net').replace(/\/$/, '');
   // Require https before sending the token — HTTP would expose it over an insecure transport
   // (localhost may be plain http for dev). This does not vouch for an arbitrary https host.
-  let host; try { host = new URL(base); } catch { die(`invalid SEAL_API_BASE: ${base}`); }
+  let host; try { host = new URL(base); } catch { throw new Error(`invalid SEAL_API_BASE: ${base}`); }
   const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(host.hostname);
-  if (host.protocol !== 'https:' && !isLocal) die(`refusing to send your token over ${host.protocol}// — SEAL_API_BASE must be https`);
+  if (host.protocol !== 'https:' && !isLocal) throw new Error(`refusing to send your token over ${host.protocol}// — SEAL_API_BASE must be https`);
   const consented = !!state.shared_at;
 
   // One-time notice, then silent (the consent model the user chose).
-  if (!consented && !flag('confirm')) {
-    out({ ok: true, action: 'share', needs_consent: true, doc: basename(doc), host: base,
-      notice: `Sharing uploads "${basename(doc)}" to ${base} and mints a public, read-only link — anyone with the link can view it, it may be cached or indexed, and it expires after about two weeks. Aside from any Slack/Teams/email notifications you've set up, this is the only thing sealmd sends off your machine, and it uploads the document body only — your local comments are not part of this upload. Re-run with --confirm to proceed. After this, re-sharing this doc is silent.` });
-    return;
+  if (!consented && !confirm) {
+    return { ok: true, action: 'share', needs_consent: true, doc: basename(doc), host: base,
+      notice: `Sharing uploads "${basename(doc)}" to ${base} and mints a public, read-only link — anyone with the link can view it, it may be cached or indexed, and it expires after about two weeks. Aside from any Slack/Teams/email notifications you've set up, this is the only thing sealmd sends off your machine, and it uploads the document body only — your local comments are not part of this upload. Re-run with --confirm to proceed. After this, re-sharing this doc is silent.` };
   }
 
   const token = process.env.SEAL_API_TOKEN;
-  if (!token) die('to share a hosted link, mint a token at ' + base + '/settings/tokens and set SEAL_API_TOKEN=<token> in your environment, then retry');
+  if (!token) throw new Error('to share a hosted link, mint a token at ' + base + '/settings/tokens and set SEAL_API_TOKEN=<token> in the environment seal runs in, then retry');
   const md = readDoc(doc);
-  if (!md.trim()) die('nothing to share — the doc is empty');
+  if (!md.trim()) throw new Error('nothing to share — the doc is empty');
   // Identity: once we know the hosted source_id (captured on the first share) we
   // re-share BY ID, so two different local docs that happen to share a basename
   // (frontend/spec.md vs backend/spec.md) can never collide onto one hosted source,
   // and a hosted-side rename can't fork a new one. The first share is by name.
-  // Guard against `--title --confirm` swallowing the next flag as the value.
-  const wantedRaw = arg('title');
-  const wanted = wantedRaw && !wantedRaw.startsWith('-') ? wantedRaw : null;
+  const wanted = wantedTitle;
   const title = state.source_name || wanted || basename(doc).replace(/\.md$/i, '');
   const titleIgnored = (state.source_name || state.source_id) && wanted && wanted !== state.source_name ? wanted : null;
   const reqBody = state.source_id ? { source_id: state.source_id, markdown: md } : { source_name: title, markdown: md };
@@ -935,10 +934,10 @@ async function cmdShare() {
       body: JSON.stringify(reqBody),
     });
     body = await res.json().catch(() => ({}));
-  } catch (e) { die(`could not reach ${base}: ${e.message}`); }
+  } catch (e) { throw new Error(`could not reach ${base}: ${e.message}`); }
   if (!res.ok) {
     const msg = (body && body.error && body.error.message) || res.statusText || `HTTP ${res.status}`;
-    die(`publish failed (${res.status}): ${msg}` + (res.status === 401 ? ' — check SEAL_API_TOKEN' : ''));
+    throw new Error(`publish failed (${res.status}): ${msg}` + (res.status === 401 ? ' — check SEAL_API_TOKEN' : ''));
   }
   const unchanged = !!(body.deduped || body.replayed);
   // A dedup/replay response carries no fresh share_path; fall back to the link we
@@ -947,7 +946,7 @@ async function cmdShare() {
   // URL, so fail loud and point the user at the site rather than report success.
   const freshLink = !!body.share_path;
   const url = freshLink ? base + body.share_path : (state.share_url || null);
-  if (!url) die(`${base} accepted the upload but returned no share link — this content may already be published; open ${base} to grab the link, or edit the doc and re-share`);
+  if (!url) throw new Error(`${base} accepted the upload but returned no share link — this content may already be published; open ${base} to grab the link, or edit the doc and re-share`);
 
   // A content-changing re-share mints a NEW version-bound link; the previously
   // distributed link freezes to the OLD content. Tell the caller so it can warn.
@@ -972,11 +971,20 @@ async function cmdShare() {
   if (newLink) notes.push('A new link was minted for the edited content; any previously shared link now shows the older version.');
   if (staleLink) notes.push('The doc is unchanged so no new link was minted, and the saved link is over ~2 weeks old — it may have expired. Edit the doc and re-share to mint a fresh one.');
   if (titleIgnored) notes.push(`--title "${titleIgnored}" was ignored: this doc's hosted source is locked to "${title}" from the first share; re-titling would fork a second source.`);
-  out({ ok: true, action: 'share', url, version_id: state.version_id, unchanged,
+  return { ok: true, action: 'share', url, version_id: state.version_id, unchanged,
     first_share: !consented,
     ...(notes.length ? { note: notes.join(' ') } : {}),
-    ...(titleIgnored ? { title_ignored: titleIgnored, source_name: title } : {}) });
-  process.exit(0); // fetch's keepalive socket would otherwise hold the event loop open
+    ...(titleIgnored ? { title_ignored: titleIgnored, source_name: title } : {}) };
+}
+
+async function cmdShare() {
+  const doc = docPath();
+  // Guard against `--title --confirm` swallowing the next flag as the value.
+  const wantedRaw = arg('title');
+  const wanted = wantedRaw && !wantedRaw.startsWith('-') ? wantedRaw : null;
+  const r = await coreShare(doc, { confirm: flag('confirm'), title: wanted });
+  out(r);
+  if (!r.needs_consent) process.exit(0); // fetch's keepalive socket would otherwise hold the event loop open
 }
 
 // List every top-level block with its blk-N id, so a summary author can cite the
@@ -987,6 +995,43 @@ function cmdBlocks() {
   const all = markdownBlocks(readDoc(doc));
   const blocks = arg('all') != null ? all : all.filter((b) => /^h[1-6]$/.test(b.tag));
   out({ ok: true, action: 'blocks', count: blocks.length, blocks: blocks.map((b) => ({ src: b.blk, tag: b.tag, text: b.text.slice(0, 120) })) });
+}
+
+// ---- serve: generate a role summary WITHOUT the round-trip to the AI console.
+// Shells out to the user's local `claude` CLI (their existing auth — still no
+// API key in the plugin). The page's role picker POSTs /api/role; on success the
+// summary lands in <doc>.seal.summary.json exactly as if the console wrote it.
+function generateRoleSummary(doc, role) {
+  const md = readDoc(doc);
+  const heads = markdownBlocks(md).filter((b) => /^h[1-6]$/.test(b.tag))
+    .map((b) => ({ src: b.blk, text: b.text.slice(0, 120) }));
+  const prompt = [
+    `Write a role-tailored review summary of the document below for the reviewer role: "${role}".`,
+    'Return ONLY one JSON object — no markdown fences, no prose before or after — with exactly these fields:',
+    '{"lead":"...","key_decisions":[{"label":"...","value":"...","src":"blk-N"}],"relevant_sections":[{"section":"...","detail":"...","src":"blk-N"}],"needs_attention":["..."]}',
+    'Rules: lead opens with the decision THIS role must make; key_decisions >= 3 (label = the decision, value = the substance, not a heading restatement); relevant_sections 3-6, each naming a real section and one line on what it means for this role; needs_attention >= 2 concrete open questions for this role.',
+    'src must be one of the block ids below — never invent one; omit src when no section fits.',
+    'BLOCKS: ' + JSON.stringify(heads),
+    'DOCUMENT:', md,
+  ].join('\n');
+  return new Promise((resolve, reject) => {
+    execFile('claude', ['-p', prompt], { timeout: 240000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout) => {
+      if (err) {
+        return reject(new Error(err.code === 'ENOENT'
+          ? 'claude CLI not found on PATH — paste the /sealmd:seal-role command into your AI session instead'
+          : `claude CLI failed: ${String(err.message || err).slice(0, 200)}`));
+      }
+      const s = String(stdout); const a = s.indexOf('{'); const z = s.lastIndexOf('}');
+      if (a < 0 || z <= a) return reject(new Error('claude returned no JSON'));
+      let j; try { j = JSON.parse(s.slice(a, z + 1)); } catch (e) { return reject(new Error(`claude returned invalid JSON: ${e.message}`)); }
+      const bad = ['lead', 'key_decisions', 'relevant_sections', 'needs_attention']
+        .filter((k) => !j[k] || (Array.isArray(j[k]) && !j[k].length));
+      if (bad.length) return reject(new Error(`summary missing ${bad.join(', ')}`));
+      resolve({ role, lead: j.lead, key_decisions: j.key_decisions,
+        relevant_sections: j.relevant_sections, needs_attention: j.needs_attention,
+        source_hash: liveHash(doc) });
+    });
+  });
 }
 
 // One-shot: add src="blk-N" to existing summary points that lack it, matching
@@ -1569,6 +1614,29 @@ function cmdServe() {
           const pr = corePR(doc, { title: b.title, body: b.body, branch: b.branch });
           emitEvent({ type: 'pr_opened', url: pr.url, head: pr.head, base: pr.base, created: pr.created, doc });
           return J(res, 200, { ok: true, ...pr, push_error: pr.pushError });
+        } catch (e) { return J(res, 200, { ok: false, error: String(e.message || e) }); }
+      }
+      // generate a role summary in-place via the local `claude` CLI (no console round-trip)
+      if (req.method === 'POST' && url.pathname === '/api/role') {
+        const b = await readBody(req);
+        const role = String(b.role || '').trim().slice(0, 64);
+        if (!role) return J(res, 200, { ok: false, error: 'role required' });
+        try {
+          const roleObj = await generateRoleSummary(doc, role);
+          upsertSummaryRole(doc, roleObj);
+          try { const { r } = loadSidecar(doc); regen(doc, r); } catch {}
+          emitEvent({ type: 'summary_written', role, doc });
+          return J(res, 200, { ok: true, role });
+        } catch (e) { return J(res, 200, { ok: false, error: String(e.message || e) }); }
+      }
+      // one-click hosted read-only link (same consent + token gates as `seal share`;
+      // the dialog shows the consent notice on the first call, then confirms)
+      if (req.method === 'POST' && url.pathname === '/api/share') {
+        const b = await readBody(req);
+        try {
+          const r = await coreShare(doc, { confirm: !!b.confirm });
+          if (r.url) emitEvent({ type: 'shared', url: r.url, doc });
+          return J(res, 200, r);
         } catch (e) { return J(res, 200, { ok: false, error: String(e.message || e) }); }
       }
       // toggle auto-commit (commit+push after each comment/suggestion)

@@ -1414,13 +1414,34 @@ function showPasteCommand(label,near){
   setActiveRole(near,label);
 }
 
+// Serve: generate the summary right here — POST /api/role, the server shells out
+// to the local claude CLI and writes the summary file; reload picks it up.
+// Falls back to the paste command if the CLI is missing or generation fails.
+function generateRoleLive(label,near){
+  const {pick}=clearAfterPicker();if(!pick)return;
+  const note=document.createElement('div');note.className='rolenote';
+  note.innerHTML='<span>Generating <b>'+escapeText(label)+'</b> summary with your local Claude — usually under a minute. Meanwhile you\\'re seeing <b>'+escapeText(labelFor(near))+'</b>.</span>';
+  pick.after(note);
+  const wrap=document.createElement('div');wrap.id='sumReady';wrap.innerHTML=summaryFor(near);
+  pick.parentNode.appendChild(wrap);
+  setActiveRole(near,label);
+  fetch('/api/role',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({role:label})})
+    .then(r=>r.json())
+    .then(j=>{
+      if(j.ok){try{sessionStorage.setItem('seal-role',slugifyRole(label))}catch(e){}location.reload();}
+      else{note.remove();toast('Error: '+(j.error||'generation failed'));showPasteCommand(label,near);}
+    })
+    .catch(e=>{note.remove();toast('Error: '+e.message);showPasteCommand(label,near);});
+}
+
 // The single role-switch entry point (reused by .rp-opt clicks and #lensForm submit).
 function gotoRole(raw){
   const label=String(raw||'').trim();if(!label)return;
   const {hit,exact}=nearestRole(label);
   if(exact){applyRole(hit);return;}
-  // Unknown role: no auto-generation. Hand over the paste command (both serve
-  // and static) and show the nearest baked summary meanwhile.
+  // Unknown role: serve generates it in-place via the local claude CLI; a static
+  // page can't POST, so it hands over the paste command instead.
+  if(SEAL.mode==='serve'){generateRoleLive(label,hit);return;}
   showPasteCommand(label,hit);
 }
 // ---- .rolepick open/close + option select ----
@@ -1835,10 +1856,15 @@ function renderShare(){
     html+='<div class="opt"><b>📄 Self-contained file</b><p>This page is already the file — send it yourself. Run <code>seal serve</code> for a live link where reviewers comment.</p></div>';
   }
   if(!isServe)html+='<div class="opt"><b>🔗 Live + writable</b><p>Run <code>seal serve</code> for a local link where reviewers comment.</p></div>';
-  // Public read-only link (seal share) — runs in the terminal, not here: the upload
-  // is consent-gated + token-gated and the one path that leaves the machine.
-  html+='<div class="opt"><b>🔗 Public read-only link</b><p>Uploads the doc body to sealmd.net and mints a public read-only link (~2 weeks). Needs <code>SEAL_API_TOKEN</code>. Run in your terminal or ask your agent:</p>'+
-    '<div class="sharebtns"><code class="pastecmd">seal share</code><button class="btn ghost tiny" data-copycmd="seal share">Copy</button></div></div>';
+  // Public read-only link — one click in serve (POST /api/share; consent notice on
+  // first use, then silent). Static export falls back to the paste command.
+  if(isServe){
+    html+='<div class="opt"><b>🔗 Public read-only link</b><p>Uploads the doc body to sealmd.net and mints a public read-only link (~2 weeks).</p>'+
+      '<div id="shareLinkRow" class="sharebtns"><button class="btn primary tiny" id="shareLinkGo">Get public link</button></div></div>';
+  }else{
+    html+='<div class="opt"><b>🔗 Public read-only link</b><p>Uploads the doc body to sealmd.net and mints a public read-only link (~2 weeks). Needs <code>SEAL_API_TOKEN</code>. Run in your terminal or ask your agent:</p>'+
+      '<div class="sharebtns"><code class="pastecmd">seal share</code><button class="btn ghost tiny" data-copycmd="seal share">Copy</button></div></div>';
+  }
   html+='<div class="opt"><b>🌐 Shared link + verified identity</b><p>One link, anywhere, any device — reviewers sign in once and every approval is bound to a verified identity. No install, full audit trail. Publish with <code>seal publish</code> → <a href="https://sealmd.net" target="_blank" rel="noopener">sealmd.net</a>.</p></div>';
   b.innerHTML=html;
   const prGo=document.getElementById('prGo');
@@ -1851,6 +1877,35 @@ function renderShare(){
       else{toast('Error: '+(j.error||'PR failed'));prGo.textContent='Commit & open PR';prGo.disabled=false;}}
     catch(e){toast('Error: '+e.message);prGo.textContent='Commit & open PR';prGo.disabled=false;}
   };
+  // One-click public link: first POST returns needs_consent + notice → inline
+  // confirm; second POST (confirm:true) uploads and hands back the link.
+  const shareGo=document.getElementById('shareLinkGo');
+  if(shareGo){
+    const row=document.getElementById('shareLinkRow');
+    const showLink=j=>{row.innerHTML='<p><a href="'+j.url+'" target="_blank" rel="noopener">'+escapeText(j.url)+'</a>'+(j.note?' <span style="color:var(--muted)">'+escapeText(j.note)+'</span>':'')+'</p><button class="btn ghost tiny" id="shareLinkCopy">Copy link</button>';
+      document.getElementById('shareLinkCopy').onclick=()=>navigator.clipboard.writeText(j.url).then(()=>toast('Link copied'));
+      toast(j.unchanged?'Link ready (unchanged doc — same link)':'Public link minted ✓');};
+    const fail=msg=>{row.innerHTML='<p style="color:var(--muted)">'+escapeText(msg)+'</p><button class="btn ghost tiny" id="shareLinkRetry">Retry</button>';
+      document.getElementById('shareLinkRetry').onclick=()=>renderShare();};
+    const post=async confirm=>{
+      try{return await(await fetch('/api/share',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(confirm?{confirm:true}:{})})).json();}
+      catch(e){return {ok:false,error:e.message};}};
+    shareGo.onclick=async()=>{
+      shareGo.textContent='Checking…';shareGo.disabled=true;
+      const j=await post(false);
+      if(!j.ok){fail(j.error||'share failed');return;}
+      if(j.url){showLink(j);return;}
+      if(j.needs_consent){
+        row.innerHTML='<p class="consent" style="font-size:12px">'+escapeText(j.notice)+'</p>'+
+          '<button class="btn primary tiny" id="shareLinkYes">I understand — get link</button>';
+        document.getElementById('shareLinkYes').onclick=async()=>{
+          const y=document.getElementById('shareLinkYes');y.textContent='Uploading…';y.disabled=true;
+          const k=await post(true);
+          if(k.ok&&k.url)showLink(k);else fail(k.error||'share failed');
+        };
+      }
+    };
+  }
   // Auto-push toggle — flips server-side AUTO_COMMIT so the sidecar is committed
   // and pushed after every change, keeping concurrent reviewers in sync.
   const autoPush=document.getElementById('autoPush'),autoPushLbl=document.getElementById('autoPushLbl');
