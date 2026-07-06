@@ -2000,7 +2000,7 @@ function galleryBadge(e) {
   if (e.status === 'draft' && !e.total) return '<span class="badge draft">Draft</span>';
   return '<span class="badge review">In review</span>';
 }
-function buildGalleryPage(entries, root, outFile, { bundle = false, serve = false } = {}) {
+function buildGalleryPage(entries, root, outFile, { bundle = false, serve = false, liveLinks = false, hubPort = 4400 } = {}) {
   // realpath both sides: /tmp vs /private/tmp style symlinks otherwise yield
   // relative links that resolve to nowhere.
   const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
@@ -2012,6 +2012,11 @@ function buildGalleryPage(entries, root, outFile, { bundle = false, serve = fals
     const openTxt = e.open
       ? `${e.open} open comment${e.open === 1 ? '' : 's'}${e.suggestions ? ` · ${e.suggestions} suggestion${e.suggestions === 1 ? '' : 's'}` : ''}`
       : 'no open comments';
+    // --live-links: card targets the gallery hub on this machine for a LIVE
+    // review; the embedded copy stays reachable via the "offline snapshot"
+    // button (the [data-doc] overlay handler) for when the hub isn't running.
+    const live = bundle && liveLinks && e.embed != null;
+    const snap = live ? `<button class="snap" type="button" data-doc="${e.embedIndex}" data-doc-title="${escapeHtml(e.title)}">offline snapshot</button>` : '';
     const body = `<div class="main">
       <div class="title">${escapeHtml(e.title)}</div>
       <div class="meta">
@@ -2024,12 +2029,14 @@ function buildGalleryPage(entries, root, outFile, { bundle = false, serve = fals
     <div class="right">
       ${galleryBadge(e)}
       <span class="ptxt">${escapeHtml(openTxt)}</span>
+      ${snap}
     </div>`;
     const dataTitle = escapeHtml(e.title.toLowerCase());
     // serve mode: EVERY card opens live (the hub starts a `seal serve` on demand
     // and redirects) — a missing review.html is irrelevant, serve renders live.
     if (serve) return `<a class="doc" href="/open/${idx}" data-title="${dataTitle}">${body}</a>`;
     if (!e.html) return `<div class="doc dead" data-title="${dataTitle}">${body}</div>`;
+    if (live) return `<a class="doc" href="http://127.0.0.1:${hubPort}/open/${idx}" target="_blank" rel="noopener" data-title="${dataTitle}">${body}</a>`;
     // bundle mode: the review pages ride inside this file, so a card opens an
     // overlay iframe instead of navigating to a sibling file that won't exist
     // wherever the bundle lands (claude.ai artifact, email attachment, …).
@@ -2113,6 +2120,8 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
   .badge.review{background:var(--seal-soft);color:var(--seal-ink)}
   .badge.approved{background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-line)}
   .ptxt{font-size:11px;color:var(--muted)}
+  .snap{border:0;background:none;padding:0;font-size:11px;color:var(--seal);cursor:pointer;font-family:inherit}
+  .snap:hover{text-decoration:underline}
   .askline{font-size:12px;color:var(--ink-soft);display:flex;align-items:center;gap:6px;margin-top:4px}
   .askline.warn{color:var(--amber)}
   .empty{text-align:center;padding:34px;color:var(--muted);font-size:13px;border:1px dashed var(--line-strong);border-radius:var(--r-lg)}
@@ -2179,7 +2188,7 @@ ${bundle ? `<div class="viewer" id="viewer" hidden>
       document.getElementById('vback').addEventListener('click', vclose);
       document.addEventListener('keydown', function(e){ if(e.key === 'Escape' && !viewer.hidden) vclose(); });
       document.addEventListener('click', function(e){
-        var card = e.target.closest('a.doc[data-doc]'); if(!card) return;
+        var card = e.target.closest('[data-doc]'); if(!card) return;
         e.preventDefault();
         var el = document.getElementById('doc-' + card.getAttribute('data-doc')); if(!el) return;
         vtitle.textContent = card.getAttribute('data-doc-title') || '';
@@ -2303,6 +2312,9 @@ function cmdGallery() {
   if (flag('serve')) return cmdGalleryServe(root);
   const entries = scanGalleryEntries(root);
   const bundle = flag('bundle');
+  const liveLinks = flag('live-links');
+  if (liveLinks && !bundle) die('--live-links only applies to --bundle (plain gallery already links local files; --serve is already live)');
+  const hubPort = parseInt(arg('hub-port') || '4400', 10);
   if (bundle) {
     let i = 0;
     for (const e of entries) {
@@ -2313,7 +2325,7 @@ function cmdGallery() {
   }
   // default name ends in .review.html so init's *.review.html gitignore rule covers it
   const outFile = arg('out') || join(root, bundle ? 'gallery.bundle.review.html' : 'gallery.review.html');
-  const page = buildGalleryPage(entries, root, outFile, { bundle });
+  const page = buildGalleryPage(entries, root, outFile, { bundle, liveLinks, hubPort });
   writeFileSync(outFile, page, 'utf8');
   const res = { ok: true, action: 'gallery', docs: entries.length, rendered: entries.filter((e) => e.html).length, out: outFile };
   if (bundle) {
@@ -2344,6 +2356,10 @@ Everyday:
             review server (seal serve) and redirects to it  [--port N]
             --bundle embeds the review pages INTO the gallery (one portable file:
             cards open in an overlay — works as a claude.ai artifact, attachment, …)
+            --bundle --live-links: cards target the local hub instead
+            (http://127.0.0.1:<hub-port>/open/<n>, new tab) so a click opens the
+            LIVE review when \`seal gallery --serve\` is running on this machine;
+            the embedded copy stays reachable via "offline snapshot"  [--hub-port 4400]
 
 Sharing:
   commit    stage + commit the review (doc + .seal.md + summaries) to git  [-m "msg"] [--push]
@@ -2394,7 +2410,7 @@ const COMMAND_FLAGS = {
   reopen: { value: ['id', ...RENDER_V], bool: RENDER_B },
   accept: { value: ['id', ...RENDER_V], bool: RENDER_B },
   render: { value: RENDER_V, bool: RENDER_B },
-  gallery: { value: ['out', 'port'], bool: ['open', 'bundle', 'serve'] },
+  gallery: { value: ['out', 'port', 'hub-port'], bool: ['open', 'bundle', 'serve', 'live-links'] },
   summary: { value: ['role', 'file', 'json', ...RENDER_V], bool: RENDER_B },
   pending: { value: [], bool: ['json'] },
   commit: { value: ['message', 'm'], bool: ['push'] },

@@ -77,6 +77,23 @@ test('gallery --bundle embeds review pages and drops file links', () => {
   } finally { ws.cleanup(); }
 });
 
+test('gallery --bundle --live-links: cards target the hub, snapshot stays embedded', () => {
+  const ws = initWorkspace();
+  try {
+    runSeal(['render', '--in', ws.doc], { cwd: ws.dir });
+    const g = runSeal(['gallery', ws.dir, '--bundle', '--live-links', '--hub-port', '4409'], { cwd: ws.dir });
+    assert.equal(g.code, 0, g.stderr);
+    const html = readFileSync(join(ws.dir, 'gallery.bundle.review.html'), 'utf8');
+    assert.match(html, /href="http:\/\/127\.0\.0\.1:4409\/open\/0" target="_blank"/, 'card links to the local hub');
+    assert.match(html, /class="snap"[^>]*data-doc="0"/, 'offline snapshot button wired to the embed');
+    assert.match(html, /class="embedded-doc" id="doc-0"/, 'review page still embedded');
+    // without --bundle the flag is an error, not a silent no-op
+    const bad = runSeal(['gallery', ws.dir, '--live-links'], { cwd: ws.dir });
+    assert.equal(bad.code, 1);
+    assert.match(bad.stderr, /--live-links only applies to --bundle/);
+  } finally { ws.cleanup(); }
+});
+
 test('gallery --serve: card URL 302s to a live review server', async () => {
   const ws = initWorkspace();
   const port = 24000 + Math.floor(Math.random() * 10000);
