@@ -226,15 +226,33 @@ export function personForRole(people, role) {
 }
 // ---- people directory + notification prefs --------------------------------
 function peopleFilePath(doc) { return doc.replace(/\.md$/i, '') + '.seal.people.json'; }
+// Weakest people layer: recent git authors of the doc's repo — real names +
+// emails with zero curation. Bots and CI identities are noise, not reviewers.
+function gitPeople(doc) {
+  const out = {};
+  try {
+    const lines = execFileSync('git', ['log', '--format=%aN|%aE', '-100'],
+      { cwd: dirname(doc), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).split('\n');
+    for (const l of lines) {
+      const [name, email] = l.split('|');
+      if (!name || out[name]) continue;
+      if (/\[bot\]|^claude\b|^github-actions/i.test(name) || /noreply|no-reply/i.test(email || '')) continue;
+      out[name] = email ? { email } : {};
+      if (Object.keys(out).length >= 20) break;
+    }
+  } catch {} // not a repo / no git → no layer
+  return out;
+}
 function readPeople(doc) {
-  // Base: people scraped from the doc (names + emails). Override: explicit
-  // <doc>.seal.people.json (handles/slack/email the user curated).
+  // Base: recent git authors (weakest). Then people scraped from the doc.
+  // Override: explicit <doc>.seal.people.json (handles/slack/email the user curated).
   let docPeople = {};
   try { docPeople = extractPeople(normalizeMarkdown(readDoc(doc))); } catch {}
   let filePeople = {};
   const p = peopleFilePath(doc);
   if (existsSync(p)) { try { const j = JSON.parse(readFileSync(p, 'utf8')); if (j && typeof j === 'object') filePeople = j; } catch {} }
-  const merged = { ...docPeople };
+  const merged = gitPeople(doc);
+  for (const [k, v] of Object.entries(docPeople)) merged[k] = { ...(merged[k] || {}), ...v }; // doc fields win over git
   for (const [k, v] of Object.entries(filePeople)) {
     if (k.startsWith('_')) { merged[k] = v; continue; }
     merged[k] = { ...(merged[k] || {}), ...v };  // file fields win, doc fills gaps
