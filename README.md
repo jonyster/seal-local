@@ -102,7 +102,7 @@ In the page → pick a **role** for a tailored summary → select text to **Comm
 <details>
 <summary>Power users — drive the CLI directly</summary>
 
-The whole engine is one plain Node CLI: `skills/seal-review/scripts/seal.mjs`. Subcommands: `start`, `comment`, `accept`, `resolve`, `reopen`, `reply`, `dismiss`, `pending`, `status`, `summary`, `pr`, `share`, `serve`, `render`, `commit`, `init`, `pull`, `doctor`, `hash`. (Suggestions are filed via `comment` with `old → new` and applied via `accept`.)
+The whole engine is one plain Node CLI: `skills/seal-review/scripts/seal.mjs`. Subcommands: `start`, `comment`, `accept`, `resolve`, `reopen`, `reply`, `dismiss`, `pending`, `status`, `summary`, `gallery`, `pr`, `share`, `serve`, `render`, `commit`, `init`, `pull`, `doctor`, `hash`. (Suggestions are filed via `comment` with `old → new` and applied via `accept`.)
 
 ```bash
 ENG="node /path/to/sealmd/skills/seal-review/scripts/seal.mjs"
@@ -164,6 +164,7 @@ The review server binds `127.0.0.1` and token-authenticates every action. The pa
 | **Rich rendering** | Mermaid diagrams, LaTeX math (KaTeX — self-hosted, offline), and task-list checkboxes (native, disabled inputs — offline) all render in the page. |
 | **Sign-off via PR** | When the doc's ready, open a GitHub PR (`seal pr`, via local `gh`); your team approves/merges it on GitHub. |
 | **@mentions** | Tag people (auto-scraped from the doc); notify via opt-in Slack / Teams / email. |
+| **Gallery** | `seal gallery [dir]` — one page listing every review under a folder (title, owner, status, open comments), each card opening its review page. `--bundle` embeds the review pages into the gallery itself: one portable file you can email — or publish as a **claude.ai artifact** (ask Claude Code: "publish gallery.bundle.review.html as an artifact") so your reviews are one click away from any device. |
 | **Share** | A GitHub PR (via local `gh`), a portable self-contained HTML file, or a hosted read-only link (`seal share`). `seal share` uploads the doc **body** to sealmd.net for a ~2-week public read-only link — it needs a `SEAL_API_TOKEN` (mint one at [sealmd.net/settings/tokens](https://sealmd.net/settings/tokens)) and is consent-gated by a one-time notice, so it's the one sharing path that leaves your machine. It is **not** the paid identity-verified approval flow — that's the separate hosted `seal publish`. |
 | **Dark by default** | Calm-paper light + dark, remembers your choice. |
 

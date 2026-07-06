@@ -114,7 +114,7 @@ shareability + owner status to stderr — **act on it**:
 | `pull --in doc.md [--pr URL]` | Pull **new** comments from the GitHub PR back into the review sidecar. |
 | `render --in doc.md [--out f.html] [--summary s.json] [--open]` | (Re)generate the static page. `--open` opens it. |
 | `serve --in doc.md [--port N] [--open] [--notify-cmd CMD]` | **Live** review on `127.0.0.1` only. The page POSTs comments/suggestions and the engine writes the sidecar directly (no copy-paste). Each mutation streams as a `SEAL_EVENT` line on stdout — see the bridge below. |
-| `gallery [dir] [--out f.html] [--open]` | One local page listing **every review** under `dir` (default `.`) — one card per doc (title, owner, status, open-comment count), each linking to its `doc.review.html`. Output defaults to `gallery.review.html` (already gitignored). Use when the user asks "show all my reviews" or wants a hub to open docs from. |
+| `gallery [dir] [--out f.html] [--open] [--bundle]` | One local page listing **every review** under `dir` (default `.`) — one card per doc (title, owner, status, open-comment count), each linking to its `doc.review.html`. Output defaults to `gallery.review.html` (already gitignored). Use when the user asks "show all my reviews" or wants a hub to open docs from. `--bundle` embeds the review pages into the gallery (output `gallery.bundle.review.html`): one portable file whose cards open in an overlay — right answer when the user wants to email it or publish it as a **claude.ai artifact** (in a session with artifact support, publish the bundle file; ~16 MiB artifact cap, the CLI warns past 15). |
 | `hash --in doc.md` | Print the bare-hex content hash. |
 | `doctor --in doc.md` | Validate the sidecar (read-only). |
 
