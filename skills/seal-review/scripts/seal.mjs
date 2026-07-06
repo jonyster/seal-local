@@ -1967,72 +1967,199 @@ function galleryEntry(sp) {
     html: existsSync(html) ? html : null,
   };
 }
+// Prototype-faithful port of the hosted gallery board (packages/core/gallery-page.mjs
+// on sealmd.net): same header chrome, pagehead, search, section head, and list-row
+// .doc cards — local and hosted feel like one product. Hosted-only concerns
+// (auth/avatar menu, workflow tabs, stage pips, feedback widget) are dropped;
+// theme persists under the local review page's 'seal-theme' key.
+function relTime(iso, now) {
+  if (!iso) return '';
+  const then = new Date(iso).getTime();
+  if (Number.isNaN(then)) return '';
+  const s = Math.max(0, Math.floor((now - then) / 1000));
+  if (s < 45) return 'just now';
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  if (d === 1) return 'yesterday';
+  if (d < 30) return `${d}d ago`;
+  const mo = Math.floor(d / 30);
+  return mo < 12 ? `${mo}mo ago` : `${Math.floor(mo / 12)}y ago`;
+}
+const GAL_ICN = {
+  check: '<svg class="icon" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>',
+  plus: '<svg class="icon" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+  search: '<svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4-4"/></svg>',
+  sun: '<svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg>',
+  moon: '<svg class="icon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>',
+};
+function galleryBadge(e) {
+  if (e.status === 'approved') return `<span class="badge approved">${GAL_ICN.check}Approved</span>`;
+  if (e.status === 'draft' && !e.total) return '<span class="badge draft">Draft</span>';
+  return '<span class="badge review">In review</span>';
+}
 function buildGalleryPage(entries, root, outFile) {
   // realpath both sides: /tmp vs /private/tmp style symlinks otherwise yield
   // relative links that resolve to nowhere.
   const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
   const outDir = real(dirname(resolve(outFile)));
   const rel = (p) => relative(outDir, real(p)).split(sep).join('/');
+  const now = Date.now();
   const cards = entries.map((e) => {
-    const badges = [
-      `<span class="badge ${e.status === 'open' ? 'seal' : 'ok'}">${escapeHtml(e.status)}</span>`,
-      e.open ? `<span class="badge amber">${e.open} open comment${e.open === 1 ? '' : 's'}</span>` : `<span class="badge">no open comments</span>`,
-      e.suggestions ? `<span class="badge">${e.suggestions} suggestion${e.suggestions === 1 ? '' : 's'}</span>` : '',
-    ].filter(Boolean).join(' ');
-    const meta = [e.owner && `by ${escapeHtml(e.owner)}`, e.updated && `updated ${escapeHtml(String(e.updated).slice(0, 10))}`]
-      .filter(Boolean).join(' · ');
-    const body = `
-      <div class="gc-title">${escapeHtml(e.title)}</div>
-      <div class="gc-src">${escapeHtml(e.source)}</div>
-      ${meta ? `<div class="gc-meta">${meta}</div>` : ''}
-      <div class="gc-badges">${badges}</div>
-      ${e.html ? '' : `<div class="gc-meta gc-warn">not rendered — run: seal render --in ${escapeHtml(e.doc)}</div>`}`;
+    const when = relTime(e.updated, now);
+    const openTxt = e.open
+      ? `${e.open} open comment${e.open === 1 ? '' : 's'}${e.suggestions ? ` · ${e.suggestions} suggestion${e.suggestions === 1 ? '' : 's'}` : ''}`
+      : 'no open comments';
+    const body = `<div class="main">
+      <div class="title">${escapeHtml(e.title)}</div>
+      <div class="meta">
+        <span class="origin">${escapeHtml(e.source)}</span>
+        ${e.owner ? `<span>· ${escapeHtml(e.owner)}</span>` : ''}
+        ${when ? `<span>· ${escapeHtml(when)}</span>` : ''}
+      </div>
+      ${e.html ? '' : `<div class="askline warn">not rendered — run: seal render --in ${escapeHtml(e.doc)}</div>`}
+    </div>
+    <div class="right">
+      ${galleryBadge(e)}
+      <span class="ptxt">${escapeHtml(openTxt)}</span>
+    </div>`;
+    const dataTitle = escapeHtml(e.title.toLowerCase());
     return e.html
-      ? `<a class="gcard" href="${escapeHtml(rel(e.html))}">${body}</a>`
-      : `<div class="gcard gcard-dead">${body}</div>`;
+      ? `<a class="doc" href="${escapeHtml(rel(e.html))}" data-title="${dataTitle}">${body}</a>`
+      : `<div class="doc dead" data-title="${dataTitle}">${body}</div>`;
   }).join('\n');
-  const empty = `<div class="gempty">No reviews found under <code>${escapeHtml(root)}</code>. Start one with <code>seal &lt;doc.md&gt;</code>.</div>`;
+  const empty = `<div class="empty">No reviews found under <code>${escapeHtml(root)}</code>.<div class="empty-cta"><span>Start one with <code>seal &lt;doc.md&gt;</code> (or /sealmd in Claude Code) and it shows up here.</span></div></div>`;
+  const dirName = basename(root) || root;
   return `<!DOCTYPE html><html lang="en" data-theme="dark"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#5266eb">
 <link rel="icon" type="image/svg+xml" href="${FAVICON_HREF}">
-<title>Seal — Gallery</title>
+<title>Seal — Documents</title>
+<script>(function(){try{var t=localStorage.getItem('seal-theme');if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}})();</script>
 <style>${minCss(`
   ${THEME_CSS}
   *{box-sizing:border-box}
-  body{margin:0;background:var(--app);color:var(--ink);font-family:var(--font-sans);line-height:1.5;-webkit-font-smoothing:antialiased}
-  a{color:var(--seal)}code{font-family:var(--font-mono)}
-  header.top{background:var(--panel-2);border-bottom:1px solid var(--line);position:sticky;top:0}
-  header.top .row{display:flex;align-items:baseline;gap:12px;padding:10px 20px}
+  body{margin:0;background:var(--app);color:var(--ink);line-height:1.5;letter-spacing:-.005em;-webkit-font-smoothing:antialiased;
+    font-family:var(--font-sans);transition:background var(--t-base) var(--ease),color var(--t-base) var(--ease)}
+  a{color:inherit;text-decoration:none}
+  button{font-family:inherit}
+  code{font-family:var(--font-mono)}
+  .icon{width:16px;height:16px;display:inline-block;flex-shrink:0;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle}
+  header.top{background:var(--panel-2);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:50}
+  header.top .row{display:flex;align-items:center;gap:12px;padding:8px 16px;flex-wrap:wrap}
   .logo{display:flex;align-items:center;gap:8px;font-weight:600;font-size:16px;color:var(--ink);letter-spacing:-.01em}
-  .seal-mark{display:inline-flex;align-items:center;color:var(--seal)}
-  .seal-mark svg{width:28px;height:22px;display:block}
-  .pagename{font-weight:600;font-size:18px;letter-spacing:-.01em}
-  .count{font-size:12.5px;color:var(--muted);margin-left:auto}
-  main{max-width:980px;margin:0 auto;padding:24px 20px}
-  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
-  .gcard{display:block;background:var(--paper);border:1px solid var(--card-border);border-radius:var(--r-lg);
-    padding:16px;text-decoration:none;color:var(--ink);box-shadow:var(--shadow-card)}
-  a.gcard:hover{background:var(--panel-hover);box-shadow:var(--shadow-pop)}
-  .gcard-dead{opacity:.7}
-  .gc-title{font-weight:600;font-size:15.5px;letter-spacing:-.01em;margin-bottom:2px}
-  .gc-src{font-family:var(--font-mono);font-size:11.5px;color:var(--muted);margin-bottom:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .gc-meta{font-size:12px;color:var(--muted);margin-bottom:8px}
-  .gc-warn{color:var(--amber);margin-top:8px;margin-bottom:0}
-  .gc-badges{display:flex;gap:6px;flex-wrap:wrap}
-  .badge{font-size:11.5px;font-weight:600;border-radius:var(--r-pill);padding:3px 10px;border:1px solid var(--line-strong);background:var(--fill);color:var(--muted)}
-  .badge.ok{color:var(--ok);background:var(--ok-soft);border-color:var(--ok-line)}
-  .badge.amber{color:var(--amber);background:var(--amber-soft)}
-  .badge.seal{color:var(--seal);background:var(--seal-soft);border-color:var(--seal-line)}
-  .gempty{color:var(--muted);padding:48px 0;text-align:center}
+  .seal-mark{display:inline-flex;color:var(--seal)} .seal-mark svg{width:28px;height:22px;display:block}
+  .wschip{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-soft);font-weight:500;background:var(--fill);border:1px solid var(--line);padding:5px 10px;border-radius:var(--r-md);max-width:280px}
+  .wschip .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-mono);font-size:12px}
+  .spacer{flex:1}
+  .iconbtn{width:34px;height:34px;padding:0;border-radius:var(--r-md);border:1px solid var(--line);background:var(--fill);color:var(--ink-soft);display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+  .iconbtn:hover{background:var(--fill-strong)}
+  .thi{display:inline-flex;align-items:center}
+  :root[data-theme="dark"] .thi-moon{display:none}
+  :root:not([data-theme="dark"]) .thi-sun{display:none}
+  main{max-width:1180px;margin:0 auto;padding:26px 22px 80px}
+  .pagehead{display:flex;align-items:flex-end;gap:16px}
+  .pagehead h1{font-size:23px;font-weight:600;letter-spacing:-.02em;margin:0}
+  .pagehead .sub{font-size:13px;color:var(--muted);margin-top:3px}
+  .btn{border:0;border-radius:var(--r-md);padding:8px 13px;font-size:13px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:7px;transition:background var(--t-fast) var(--ease)}
+  .btn .icon{width:15px;height:15px}
+  .btn.primary{background:var(--seal);color:var(--on-accent)} .btn.primary:hover{background:var(--seal-press)}
+  .newwrap{position:relative}
+  .newpop{position:absolute;right:0;top:calc(100% + 8px);min-width:340px;background:var(--paper);border:1px solid var(--line-strong);border-radius:var(--r-md);box-shadow:var(--shadow-pop);padding:14px;z-index:80;text-align:left}
+  .np-title{font-size:13px;font-weight:600;margin-bottom:10px}
+  .np-row{display:flex;align-items:center;gap:10px;margin-bottom:8px;font-size:12.5px}
+  .np-row code{background:var(--panel);padding:3px 8px;border-radius:var(--r-sm);font-size:12px}
+  .np-k{font-size:11.5px;font-weight:600;color:var(--muted);min-width:82px}
+  .np-hint{font-size:11.5px;color:var(--muted);margin-top:10px}
+  .toolrow{display:flex;align-items:center;gap:10px;margin:20px 0 8px}
+  .search{flex:1;max-width:280px;margin-left:auto;display:flex;align-items:center;gap:7px;background:var(--input-fill);border:1px solid var(--line-strong);border-radius:var(--r-md);padding:7px 11px}
+  .search:focus-within{border-color:var(--seal)}
+  .search input{border:0;outline:0;background:transparent;color:var(--ink);font-size:13px;width:100%;font-family:inherit}
+  .search .icon{width:14px;height:14px;color:var(--muted)}
+  .section{margin-top:26px}
+  .section > .shead{display:flex;align-items:center;gap:9px;margin-bottom:12px}
+  .section .shead h2{font-size:14px;font-weight:600;letter-spacing:.01em;margin:0;color:var(--ink)}
+  .section .shead .n{font-size:12px;color:var(--muted);background:var(--fill);border-radius:var(--r-pill);padding:1px 9px;font-weight:600}
+  .section .shead .hint{font-size:12px;color:var(--muted);margin-left:auto}
+  .grid{display:grid;gap:12px}
+  .doc{position:relative;background:var(--paper);border:1px solid var(--card-border);box-shadow:var(--shadow-card);border-radius:var(--r-lg);padding:15px 17px;display:grid;grid-template-columns:1fr auto;gap:6px 18px;cursor:pointer;transition:box-shadow var(--t-fast),transform var(--t-fast)}
+  .doc:hover{box-shadow:var(--shadow-pop);transform:translateY(-1px)}
+  .doc.dead{cursor:default;opacity:.75}
+  .doc.dead:hover{transform:none;box-shadow:var(--shadow-card)}
+  .doc .main{min-width:0}
+  .doc .title{font-size:15px;font-weight:600;color:var(--ink);margin:0 0 4px;display:flex;align-items:center;gap:8px}
+  .doc .meta{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+  .origin{display:inline-flex;align-items:center;gap:4px;font-family:var(--font-mono);font-size:11px;color:var(--muted);background:var(--panel);padding:2px 7px;border-radius:var(--r-sm)}
+  .doc .right{display:flex;flex-direction:column;align-items:flex-end;justify-content:center;gap:8px;text-align:right}
+  .badge{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:600;border-radius:var(--r-pill);padding:3px 10px;white-space:nowrap;letter-spacing:.005em}
+  .badge .icon{width:12px;height:12px}
+  .badge.draft{background:var(--fill);color:var(--muted)}
+  .badge.review{background:var(--seal-soft);color:var(--seal-ink)}
+  .badge.approved{background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-line)}
+  .ptxt{font-size:11px;color:var(--muted)}
+  .askline{font-size:12px;color:var(--ink-soft);display:flex;align-items:center;gap:6px;margin-top:4px}
+  .askline.warn{color:var(--amber)}
+  .empty{text-align:center;padding:34px;color:var(--muted);font-size:13px;border:1px dashed var(--line-strong);border-radius:var(--r-lg)}
+  .empty-cta{margin-top:16px;display:flex;flex-direction:column;align-items:center;gap:8px}
+  .empty-cta span{font-size:12px;color:var(--muted);max-width:52ch}
+  .hidden{display:none !important}
+  @media(max-width:640px){
+    main{padding:20px 14px 64px}
+    .search{max-width:none}
+    .doc{grid-template-columns:1fr}
+    .doc .right{align-items:flex-start;text-align:left;margin-top:6px;flex-direction:row;flex-wrap:wrap}
+  }
 `)}</style>
-<script>try{const t=localStorage.getItem('seal-theme');if(t)document.documentElement.dataset.theme=t}catch{}</script>
 </head><body>
-<header class="top"><div class="row">
-  <span class="logo"><span class="seal-mark">${SEAL_SVG}</span>Seal</span>
-  <span class="pagename">Gallery</span>
-  <span class="count">${entries.length} review${entries.length === 1 ? '' : 's'}</span>
-</div></header>
-<main>${entries.length ? `<div class="grid">\n${cards}\n</div>` : empty}</main>
+<header class="top">
+  <div class="row">
+    <span class="logo"><span class="seal-mark">${SEAL_SVG}</span> Seal</span>
+    <span class="wschip" title="${escapeHtml(root)}"><span class="t">${escapeHtml(dirName)}</span></span>
+    <div class="spacer"></div>
+    <button class="iconbtn" type="button" title="Toggle theme"
+      onclick="(function(){var r=document.documentElement;var t=r.getAttribute('data-theme')==='dark'?'light':'dark';r.setAttribute('data-theme',t);try{localStorage.setItem('seal-theme',t);}catch(e){}})()"><span class="thi thi-moon">${GAL_ICN.moon}</span><span class="thi thi-sun">${GAL_ICN.sun}</span></button>
+  </div>
+</header>
+<main>
+  <div class="pagehead">
+    <div><h1>Documents</h1><div class="sub">Local reviews under <code>${escapeHtml(root)}</code> — refresh with <code>seal gallery</code>.</div></div>
+    <div class="spacer"></div>
+    <div class="newwrap">
+      <button class="btn primary" type="button" id="newdoc" aria-haspopup="true" aria-expanded="false">${GAL_ICN.plus}New document</button>
+      <div class="newpop" id="newpop" hidden>
+        <div class="np-title">Start a review on any Markdown file</div>
+        <div class="np-row"><span class="np-k">Claude Code</span><code>/sealmd new your-doc.md</code></div>
+        <div class="np-row"><span class="np-k">CLI</span><code>seal your-doc.md</code></div>
+        <div class="np-hint">Then rerun <code>seal gallery</code> and it appears here.</div>
+      </div>
+    </div>
+  </div>
+  ${entries.length ? `<div class="toolrow"><div class="search">${GAL_ICN.search}<input id="q" type="search" placeholder="Search documents…" autocomplete="off"></div></div>` : ''}
+  <div class="section">
+    <div class="shead"><h2>All documents in ${escapeHtml(dirName)}</h2><span class="n">${entries.length}</span><span class="hint">every *.seal.md review under this folder</span></div>
+    ${entries.length ? `<div class="grid">\n${cards}\n</div>` : empty}
+  </div>
+</main>
+<script>
+  (function(){
+    var nb = document.getElementById('newdoc'), np = document.getElementById('newpop');
+    if(nb && np){
+      nb.addEventListener('click', function(e){ e.stopPropagation(); var show = np.hidden; np.hidden = !show; nb.setAttribute('aria-expanded', String(show)); });
+      document.addEventListener('click', function(e){ if(!np.hidden && !np.contains(e.target)){ np.hidden = true; nb.setAttribute('aria-expanded','false'); } });
+      document.addEventListener('keydown', function(e){ if(e.key === 'Escape' && !np.hidden){ np.hidden = true; nb.setAttribute('aria-expanded','false'); nb.focus(); } });
+    }
+    var q = document.getElementById('q');
+    if(!q) return;
+    q.addEventListener('input', function(){
+      var term = q.value.trim().toLowerCase();
+      [].forEach.call(document.querySelectorAll('.doc'), function(d){
+        d.classList.toggle('hidden', term && (d.getAttribute('data-title')||'').indexOf(term)<0);
+      });
+    });
+  })();
+</script>
 </body></html>`;
 }
 function cmdGallery() {
