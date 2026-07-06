@@ -32,15 +32,15 @@
 // Sidecar defaults to <doc-without-.md>.seal.md; override with --sidecar.
 // ============================================================================
 
-import { readFileSync, writeFileSync, existsSync, realpathSync, renameSync, appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, realpathSync, renameSync, appendFileSync, readdirSync, statSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { gzipSync } from 'node:zlib';
 import { randomBytes, createHash } from 'node:crypto';
-import { dirname, basename, relative, resolve, extname, sep } from 'node:path';
+import { dirname, basename, relative, resolve, extname, sep, join } from 'node:path';
 import { normalizeMarkdown, contentHash } from './anchor.mjs';
-import { renderReviewPage, deriveSummary, markdownBlocks } from './render-core.mjs';
+import { renderReviewPage, deriveSummary, markdownBlocks, escapeHtml, minCss, decodeEntities, THEME_CSS, SEAL_SVG, FAVICON_HREF } from './render-core.mjs';
 import { resolveMentions, notifyEnabled, dispatch as notifyDispatch, makeDigest, resolvePerson,
   sendSlack, sendTeams, sendEmail, sendEmailRich, formatEvent, extractPeople } from './notify.mjs';
 
@@ -1918,6 +1918,142 @@ function cmdDoctor() {
   console.log(c('32', `✓ ${sp} is well-formed`) + ` · ${r.comments.length} comment(s)`);
 }
 
+// ---- gallery: one local page listing every review under a directory --------
+// Mirrors the sealmd.net gallery for the local plugin: scan for *.seal.md
+// sidecars, one card per review, each card links to its doc.review.html.
+// Parsing here is LENIENT by design (unlike parseSidecar): a broken sidecar
+// is skipped with a warning, never fatal — a dashboard must not die because
+// one review is corrupt. Nothing here writes to any sidecar.
+function scanSidecars(root) {
+  const found = [];
+  const skip = new Set(['node_modules', '.git', 'dist', 'build']);
+  const walk = (dir, depth) => {
+    if (depth > 10) return;   // ponytail: fixed depth cap, no cycle detection — symlink loops are the caller's exotica
+    let entries; try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.name.startsWith('.') || skip.has(e.name)) continue;
+      const p = join(dir, e.name);
+      if (e.isDirectory()) walk(p, depth + 1);
+      else if (e.isFile() && /\.seal\.md$/i.test(e.name)) found.push(p);
+    }
+  };
+  walk(root, 0);
+  return found.sort();
+}
+function galleryEntry(sp) {
+  let text; try { text = readFileSync(sp, 'utf8'); } catch { return null; }
+  const re = /```json seal:([a-z]+)\n([\s\S]*?)\n```/g;
+  let docRec = null, state = null, open = 0, total = 0, suggestions = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    let obj; try { obj = JSON.parse(m[2]); } catch { continue; }
+    if (m[1] === 'document') docRec = obj;
+    else if (m[1] === 'state') state = obj;
+    else if (m[1] === 'comment') {
+      total++;
+      if (obj.status === 'open') open++;
+      if (obj.suggestion != null) suggestions++;
+    }
+  }
+  if (!docRec || !docRec.title) return null;
+  const html = sp.replace(/\.seal\.md$/i, '.review.html');
+  return {
+    sidecar: sp,
+    doc: sp.replace(/\.seal\.md$/i, '.md'),
+    title: decodeEntities(docRec.title), owner: docRec.owner || null, source: docRec.source || basename(sp),
+    status: (state && state.status) || 'open',
+    updated: (state && state.updated_at) || docRec.created_at || null,
+    open, total, suggestions,
+    html: existsSync(html) ? html : null,
+  };
+}
+function buildGalleryPage(entries, root, outFile) {
+  // realpath both sides: /tmp vs /private/tmp style symlinks otherwise yield
+  // relative links that resolve to nowhere.
+  const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+  const outDir = real(dirname(resolve(outFile)));
+  const rel = (p) => relative(outDir, real(p)).split(sep).join('/');
+  const cards = entries.map((e) => {
+    const badges = [
+      `<span class="badge ${e.status === 'open' ? 'seal' : 'ok'}">${escapeHtml(e.status)}</span>`,
+      e.open ? `<span class="badge amber">${e.open} open comment${e.open === 1 ? '' : 's'}</span>` : `<span class="badge">no open comments</span>`,
+      e.suggestions ? `<span class="badge">${e.suggestions} suggestion${e.suggestions === 1 ? '' : 's'}</span>` : '',
+    ].filter(Boolean).join(' ');
+    const meta = [e.owner && `by ${escapeHtml(e.owner)}`, e.updated && `updated ${escapeHtml(String(e.updated).slice(0, 10))}`]
+      .filter(Boolean).join(' · ');
+    const body = `
+      <div class="gc-title">${escapeHtml(e.title)}</div>
+      <div class="gc-src">${escapeHtml(e.source)}</div>
+      ${meta ? `<div class="gc-meta">${meta}</div>` : ''}
+      <div class="gc-badges">${badges}</div>
+      ${e.html ? '' : `<div class="gc-meta gc-warn">not rendered — run: seal render --in ${escapeHtml(e.doc)}</div>`}`;
+    return e.html
+      ? `<a class="gcard" href="${escapeHtml(rel(e.html))}">${body}</a>`
+      : `<div class="gcard gcard-dead">${body}</div>`;
+  }).join('\n');
+  const empty = `<div class="gempty">No reviews found under <code>${escapeHtml(root)}</code>. Start one with <code>seal &lt;doc.md&gt;</code>.</div>`;
+  return `<!DOCTYPE html><html lang="en" data-theme="dark"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="icon" type="image/svg+xml" href="${FAVICON_HREF}">
+<title>Seal — Gallery</title>
+<style>${minCss(`
+  ${THEME_CSS}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--app);color:var(--ink);font-family:var(--font-sans);line-height:1.5;-webkit-font-smoothing:antialiased}
+  a{color:var(--seal)}code{font-family:var(--font-mono)}
+  header.top{background:var(--panel-2);border-bottom:1px solid var(--line);position:sticky;top:0}
+  header.top .row{display:flex;align-items:baseline;gap:12px;padding:10px 20px}
+  .logo{display:flex;align-items:center;gap:8px;font-weight:600;font-size:16px;color:var(--ink);letter-spacing:-.01em}
+  .seal-mark{display:inline-flex;align-items:center;color:var(--seal)}
+  .seal-mark svg{width:28px;height:22px;display:block}
+  .pagename{font-weight:600;font-size:18px;letter-spacing:-.01em}
+  .count{font-size:12.5px;color:var(--muted);margin-left:auto}
+  main{max-width:980px;margin:0 auto;padding:24px 20px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
+  .gcard{display:block;background:var(--paper);border:1px solid var(--card-border);border-radius:var(--r-lg);
+    padding:16px;text-decoration:none;color:var(--ink);box-shadow:var(--shadow-card)}
+  a.gcard:hover{background:var(--panel-hover);box-shadow:var(--shadow-pop)}
+  .gcard-dead{opacity:.7}
+  .gc-title{font-weight:600;font-size:15.5px;letter-spacing:-.01em;margin-bottom:2px}
+  .gc-src{font-family:var(--font-mono);font-size:11.5px;color:var(--muted);margin-bottom:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .gc-meta{font-size:12px;color:var(--muted);margin-bottom:8px}
+  .gc-warn{color:var(--amber);margin-top:8px;margin-bottom:0}
+  .gc-badges{display:flex;gap:6px;flex-wrap:wrap}
+  .badge{font-size:11.5px;font-weight:600;border-radius:var(--r-pill);padding:3px 10px;border:1px solid var(--line-strong);background:var(--fill);color:var(--muted)}
+  .badge.ok{color:var(--ok);background:var(--ok-soft);border-color:var(--ok-line)}
+  .badge.amber{color:var(--amber);background:var(--amber-soft)}
+  .badge.seal{color:var(--seal);background:var(--seal-soft);border-color:var(--seal-line)}
+  .gempty{color:var(--muted);padding:48px 0;text-align:center}
+`)}</style>
+<script>try{const t=localStorage.getItem('seal-theme');if(t)document.documentElement.dataset.theme=t}catch{}</script>
+</head><body>
+<header class="top"><div class="row">
+  <span class="logo"><span class="seal-mark">${SEAL_SVG}</span>Seal</span>
+  <span class="pagename">Gallery</span>
+  <span class="count">${entries.length} review${entries.length === 1 ? '' : 's'}</span>
+</div></header>
+<main>${entries.length ? `<div class="grid">\n${cards}\n</div>` : empty}</main>
+</body></html>`;
+}
+function cmdGallery() {
+  const pos = process.argv[3] && !process.argv[3].startsWith('-') ? process.argv[3] : null;
+  const root = resolve(pos || '.');
+  try { if (!statSync(root).isDirectory()) die(`not a directory: ${root}`); }
+  catch { die(`not a directory: ${root}`); }
+  const entries = [];
+  for (const sp of scanSidecars(root)) {
+    const e = galleryEntry(sp);
+    if (e) entries.push(e);
+    else console.error(`seal: skipping unreadable sidecar ${sp}`);
+  }
+  entries.sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
+  // default name ends in .review.html so init's *.review.html gitignore rule covers it
+  const outFile = arg('out') || join(root, 'gallery.review.html');
+  writeFileSync(outFile, buildGalleryPage(entries, root, outFile), 'utf8');
+  out({ ok: true, action: 'gallery', docs: entries.length, rendered: entries.filter((e) => e.html).length, out: outFile });
+  maybeOpen(outFile);
+}
+
 // ===========================================================================
 const USAGE = `seal-review — fully local, two-file document review (doc.md + doc.seal.md).
 
@@ -1931,6 +2067,7 @@ Everyday:
   accept    apply a suggestion into the doc   --id ID
   resolve   --id ID   (alias: dismiss)      reopen --id ID
   status    comments + anchors      [--json]
+  gallery   one page listing every review under a directory  [dir] [--out f.html] [--open]
 
 Sharing:
   commit    stage + commit the review (doc + .seal.md + summaries) to git  [-m "msg"] [--push]
@@ -1981,6 +2118,7 @@ const COMMAND_FLAGS = {
   reopen: { value: ['id', ...RENDER_V], bool: RENDER_B },
   accept: { value: ['id', ...RENDER_V], bool: RENDER_B },
   render: { value: RENDER_V, bool: RENDER_B },
+  gallery: { value: ['out'], bool: ['open'] },
   summary: { value: ['role', 'file', 'json', ...RENDER_V], bool: RENDER_B },
   pending: { value: [], bool: ['json'] },
   commit: { value: ['message', 'm'], bool: ['push'] },
@@ -2040,6 +2178,7 @@ function run() {
       case 'reopen': cmdSetStatus('open'); break;
       case 'accept': cmdAccept(); break;
       case 'render': cmdRender(); break;
+      case 'gallery': cmdGallery(); break;
       case 'serve': cmdServe(); break;
       case 'summary': cmdSummary(); break;
       case 'pending': cmdPending(); break;
