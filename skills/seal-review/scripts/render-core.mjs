@@ -486,8 +486,15 @@ export function renderReviewPage({
     roleMap[slug] = summaryReadyInner(r, wordCount, isGeneric);
     roleLabels[slug] = r.role;
   }
-  const defaultLabel = reviewerRole || roles[0].role;
-  const defaultSlug = slugifyRole(defaultLabel) || slugifyRole(roles[0].role) || 'general';
+  let defaultLabel = reviewerRole || roles[0].role;
+  let defaultSlug = slugifyRole(defaultLabel) || slugifyRole(roles[0].role) || 'general';
+  // ponytail: reviewerRole may name a role with no baked summary (e.g. owner role
+  // set but no summary.json generated yet) → roleMap[defaultSlug] is undefined and
+  // #sumReady renders empty. Fall back to the first role that actually has a body.
+  if (!roleMap[defaultSlug]) {
+    defaultSlug = slugifyRole(roles[0].role) || 'general';
+    defaultLabel = roleLabels[defaultSlug] || roles[0].role;
+  }
 
   // Curated taxonomy (objects {value,label}) — matches sealmd.net's role picker.
   // Fall back to deriving from the pre-generated role labels if not supplied.
