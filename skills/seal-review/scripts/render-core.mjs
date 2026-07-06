@@ -716,7 +716,9 @@ export function renderReviewPage({
   /* ================= IDE 3-panel layout (default) =================
      Summary (sticky LEFT) · live doc (CENTER) · rail (RIGHT), all visible at once.
      Reuses the existing #docSummary / #page / .rail nodes. */
-  body.view-ide .canvas-area{justify-content:flex-start;align-items:flex-start;max-width:1480px;--ide-sumw:360px;--ide-railw:312px}
+  /* IDE mode owns the whole viewport — panels split one screen, so no centered
+     column cap; the doc panel absorbs every spare px. */
+  body.view-ide .canvas-area{justify-content:flex-start;align-items:flex-start;max-width:none;padding-left:20px;padding-right:20px;--ide-sumw:360px;--ide-railw:312px}
   body.view-ide .workspace{overflow:visible}       /* let the window scroll so the summary can pin */
   body.view-ide .pagecol{display:flex;gap:28px;width:auto;flex:1 1 auto;min-width:0;position:relative}
   body.view-ide .summary{display:block;flex:0 0 var(--ide-sumw);width:var(--ide-sumw);position:sticky;top:24px;align-self:flex-start;max-height:calc(100vh - 48px);overflow-y:auto}
@@ -771,6 +773,8 @@ export function renderReviewPage({
   body.view-ide.max-rail .rail{display:block;width:100%;max-width:760px;margin:0 auto}
   /* the rail is a fixed reading column — no maximize handle (only summary + doc expand/resize) */
   body.view-ide .rail > .ide-max,body.view-ide .rail > .ide-rz{display:none}
+  /* wide screens: let prose breathe wider than the classic 70ch column */
+  body.view-ide .page :is(p,li){max-width:85ch}
   /* ================= end IDE layout ================= */
   /* document typography */
   .page :is(h1,h2,h3,h4,p,li,td,th){font-family:var(--font-sans)}
