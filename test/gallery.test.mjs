@@ -4,7 +4,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { initWorkspace, runSeal } from './helper.mjs';
+import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { SEAL, initWorkspace, runSeal } from './helper.mjs';
 
 const DOC_B = '# Rollout Plan\n\n## Overview\n\nphased rollout across regions.\n';
 
@@ -73,6 +75,38 @@ test('gallery --bundle embeds review pages and drops file links', () => {
     assert.doesNotMatch(html, /href="doc\.review\.html"/, 'no sibling-file links in bundle');
     assert.ok(html.includes(JSON.stringify('bundle me').slice(1, -1)), 'comment body travels inside the bundle');
   } finally { ws.cleanup(); }
+});
+
+test('gallery --serve: card URL 302s to a live review server', async () => {
+  const ws = initWorkspace();
+  const port = 24000 + Math.floor(Math.random() * 10000);
+  const hub = spawn(process.execPath, [SEAL, 'gallery', ws.dir, '--serve', '--port', String(port)], {
+    cwd: ws.dir, env: { ...process.env, CI: '1', NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    let up = false;
+    for (let i = 0; i < 100 && !up; i++) {
+      try { await fetch(`http://127.0.0.1:${port}/`); up = true; } catch { await delay(50); }
+      if (hub.exitCode != null) break;
+    }
+    assert.ok(up, 'gallery hub came up');
+    const page = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+    assert.match(page, /href="\/open\/0"/, 'card links to /open/<idx>');
+    const r = await fetch(`http://127.0.0.1:${port}/open/0`, { redirect: 'manual' });
+    assert.equal(r.status, 302);
+    const live = r.headers.get('location');
+    assert.match(live, /^http:\/\/127\.0\.0\.1:\d+\/$/, 'redirects to a loopback live server');
+    const state = await (await fetch(live + 'api/state')).json();
+    assert.ok(state, 'live serve answers /api/state');
+    const r2 = await fetch(`http://127.0.0.1:${port}/open/0`, { redirect: 'manual' });
+    assert.equal(r2.headers.get('location'), live, 'second click reuses the same live server');
+    assert.equal((await fetch(`http://127.0.0.1:${port}/open/99`)).status, 404);
+  } finally {
+    try { hub.kill('SIGTERM'); } catch {}
+    await delay(100);
+    try { hub.kill('SIGKILL'); } catch {}
+    ws.cleanup();
+  }
 });
 
 test('gallery on an empty directory renders the empty state', () => {

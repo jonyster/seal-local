@@ -567,6 +567,10 @@ export function renderReviewPage({
     : roles.map((r) => ({ slug: slugifyRole(r.role) || 'general', label: r.role }));
   // ensure every taxonomy slug has a label for client-side labelFor()
   for (const t of taxonomy) if (!roleLabels[t.slug]) roleLabels[t.slug] = t.label;
+  // the reviewer's own role always gets a listbox entry (first), even when it
+  // isn't in the curated taxonomy — otherwise there's no "For you" to return to.
+  if (!isGeneric && !taxonomy.some((t) => t.slug === defaultSlug))
+    taxonomy.unshift({ slug: defaultSlug, label: defaultLabel });
 
   // Single inline role-picker dropdown (mirrors sealmd.net demo.html .rolepick).
   // Spark + "Summary · written for <role>" + a button that opens a listbox of every
@@ -575,8 +579,14 @@ export function renderReviewPage({
   // auto-derived (no agent) AND we're in static mode, there's nothing to switch to,
   // so we degrade to a plain non-interactive label (no button/menu).
   const rpSpark = ICONS.spark.replace('class="icon"', 'class="rp-spark"');
+  // "For you" framing (prototype sumswitch parity): the default role is the
+  // reviewer's own, so the picker reads "written for you (<Role>)" and its
+  // listbox entry "For you · <Role>". Suppressed for auto-derived summaries —
+  // a generic digest isn't written for anyone.
+  const youCur = (slug, label) => (!isGeneric && slug === defaultSlug) ? `you (${label})` : label;
+  const youOpt = (slug, label) => (!isGeneric && slug === defaultSlug) ? `For you · ${label}` : label;
   const rpOpts = taxonomy.map((t) =>
-    `<button type="button" role="option" class="rp-opt${t.slug === defaultSlug ? ' is-on' : ''}" data-role="${escapeHtml(t.slug)}">${escapeHtml(t.label)}</button>`).join('');
+    `<button type="button" role="option" class="rp-opt${t.slug === defaultSlug ? ' is-on' : ''}" data-role="${escapeHtml(t.slug)}">${escapeHtml(youOpt(t.slug, t.label))}</button>`).join('');
   const summaryHtml = (isGeneric && mode !== 'serve')
     ? `<div class="rolepick">${rpSpark}<span class="rp-pre">Auto-generated summary · <b>no agent yet</b></span></div>
 <div id="sumReady">${roleMap[defaultSlug]}</div>`
@@ -584,7 +594,7 @@ export function renderReviewPage({
   ${rpSpark}
   <span class="rp-pre">Summary · written for</span>
   <button type="button" class="rp-btn" aria-haspopup="listbox" aria-expanded="false">
-    <span class="rp-cur">${escapeHtml(defaultLabel)}</span>
+    <span class="rp-cur">${escapeHtml(youCur(defaultSlug, defaultLabel))}</span>
     <svg class="rp-car" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
   </button>
   <div class="rp-menu" role="listbox" hidden>
@@ -648,7 +658,7 @@ export function renderReviewPage({
   const shippedSummaries = {};
   for (const k in roleMap) if (k !== defaultSlug) shippedSummaries[k] = roleMap[k];
   const SEAL_JS_DATA = JSON.stringify({
-    summaries: shippedSummaries, labels: roleLabels, defaultSlug, title: title || srcName, owner: owner || null,
+    summaries: shippedSummaries, labels: roleLabels, defaultSlug, generic: isGeneric, title: title || srcName, owner: owner || null,
     docPath, enginePath, srcName, mode, wordCount, contentHash,
     people: Array.isArray(people) ? people : [],
     taxonomy: taxonomy.map((t) => ({ slug: t.slug, label: t.label })),
@@ -1385,6 +1395,8 @@ function nearestRole(input){
   return {hit:best||keys[0],exact:false};
 }
 function labelFor(slug){return SEAL.labels[slug]||slug.replace(/_/g,' ').replace(/\\b\\w/g,c=>c.toUpperCase());}
+// picker display: the reviewer's own role reads "you (<Role>)" (For-you default)
+function displayLabel(slug){const l=labelFor(slug);return(!SEAL.generic&&slug===SEAL.defaultSlug)?'you ('+l+')':l;}
 // The .rolepick header is stable; the summary body (#sumReady) and any role-note are
 // hot-swapped. clearAfterPicker() drops everything after the .rolepick so a fresh
 // body can be appended, mirroring the old clearAfterPills() but anchored on .rolepick.
@@ -1405,7 +1417,7 @@ function applyRole(slug){
   const {pick}=clearAfterPicker();if(!pick)return;
   const wrap=document.createElement('div');wrap.id='sumReady';wrap.innerHTML=summaryFor(slug);
   pick.parentNode.appendChild(wrap);
-  setActiveRole(slug,labelFor(slug));
+  setActiveRole(slug,displayLabel(slug));
   try{sessionStorage.setItem('seal-role',slug)}catch(e){}
 }
 // No live generation, no spinner, no polling: hand the user the EXACT command to
@@ -1863,19 +1875,18 @@ function renderShare(){
       '<div class="sharebtns">'+
         '<button class="btn primary tiny" id="copyAllCmts">Copy all my comments</button>'+
         '<button class="btn ghost tiny" id="emailCmts">Email to owner</button></div></div>';
-    html+='<div class="opt"><b>📄 Self-contained file</b><p>This page is already the file — send it yourself. Run <code>seal serve</code> for a live link where reviewers comment.</p></div>';
+    html+='<div class="opt"><b>📄 Forward this file</b><p>This whole page is one HTML file — email or Slack the file itself. It opens offline, nothing to install. For a live page where everyone\\'s comments land in one place, run <code>seal serve</code> in the doc folder.</p></div>';
   }
-  if(!isServe)html+='<div class="opt"><b>🔗 Live + writable</b><p>Run <code>seal serve</code> for a local link where reviewers comment.</p></div>';
   // Public read-only link — one click in serve (POST /api/share; consent notice on
   // first use, then silent). Static export falls back to the paste command.
   if(isServe){
-    html+='<div class="opt"><b>🔗 Public read-only link</b><p>Uploads the doc body to sealmd.net and mints a public read-only link (~2 weeks).</p>'+
+    html+='<div class="opt"><b>🔗 Public web link</b><p>Puts a read-only copy of the doc on sealmd.net for ~2 weeks — send the URL to anyone.</p>'+
       '<div id="shareLinkRow" class="sharebtns"><button class="btn primary tiny" id="shareLinkGo">Get public link</button></div></div>';
   }else{
-    html+='<div class="opt"><b>🔗 Public read-only link</b><p>Uploads the doc body to sealmd.net and mints a public read-only link (~2 weeks). Needs <code>SEAL_API_TOKEN</code>. Run in your terminal or ask your agent:</p>'+
+    html+='<div class="opt"><b>🔗 Public web link</b><p>Puts a read-only copy of the doc on sealmd.net for ~2 weeks — send the URL to anyone. Needs <code>SEAL_API_TOKEN</code>. Run in your terminal or ask your agent:</p>'+
       '<div class="sharebtns"><code class="pastecmd">seal share</code><button class="btn ghost tiny" data-copycmd="seal share">Copy</button></div></div>';
   }
-  html+='<div class="opt"><b>🌐 Shared link + verified identity</b><p>One link, anywhere, any device — reviewers sign in once and every approval is bound to a verified identity. No install, full audit trail. Publish with <code>seal publish</code> → <a href="https://sealmd.net" target="_blank" rel="noopener">sealmd.net</a>.</p></div>';
+  html+='<div class="opt"><b>🌐 Publish for real sign-off</b><p>When approvals matter: <code>seal publish</code> puts the doc on <a href="https://sealmd.net" target="_blank" rel="noopener">sealmd.net</a> — reviewers open one link, sign in once, and every approval is tied to a verified identity. No install for them.</p></div>';
   b.innerHTML=html;
   const prGo=document.getElementById('prGo');
   if(prGo)prGo.onclick=async()=>{

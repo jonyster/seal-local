@@ -2000,14 +2000,14 @@ function galleryBadge(e) {
   if (e.status === 'draft' && !e.total) return '<span class="badge draft">Draft</span>';
   return '<span class="badge review">In review</span>';
 }
-function buildGalleryPage(entries, root, outFile, { bundle = false } = {}) {
+function buildGalleryPage(entries, root, outFile, { bundle = false, serve = false } = {}) {
   // realpath both sides: /tmp vs /private/tmp style symlinks otherwise yield
   // relative links that resolve to nowhere.
   const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
   const outDir = real(dirname(resolve(outFile)));
   const rel = (p) => relative(outDir, real(p)).split(sep).join('/');
   const now = Date.now();
-  const cards = entries.map((e) => {
+  const cards = entries.map((e, idx) => {
     const when = relTime(e.updated, now);
     const openTxt = e.open
       ? `${e.open} open comment${e.open === 1 ? '' : 's'}${e.suggestions ? ` · ${e.suggestions} suggestion${e.suggestions === 1 ? '' : 's'}` : ''}`
@@ -2019,13 +2019,16 @@ function buildGalleryPage(entries, root, outFile, { bundle = false } = {}) {
         ${e.owner ? `<span>· ${escapeHtml(e.owner)}</span>` : ''}
         ${when ? `<span>· ${escapeHtml(when)}</span>` : ''}
       </div>
-      ${e.html ? '' : `<div class="askline warn">not rendered — run: seal render --in ${escapeHtml(e.doc)}</div>`}
+      ${e.html || serve ? '' : `<div class="askline warn">not rendered — run: seal render --in ${escapeHtml(e.doc)}</div>`}
     </div>
     <div class="right">
       ${galleryBadge(e)}
       <span class="ptxt">${escapeHtml(openTxt)}</span>
     </div>`;
     const dataTitle = escapeHtml(e.title.toLowerCase());
+    // serve mode: EVERY card opens live (the hub starts a `seal serve` on demand
+    // and redirects) — a missing review.html is irrelevant, serve renders live.
+    if (serve) return `<a class="doc" href="/open/${idx}" data-title="${dataTitle}">${body}</a>`;
     if (!e.html) return `<div class="doc dead" data-title="${dataTitle}">${body}</div>`;
     // bundle mode: the review pages ride inside this file, so a card opens an
     // overlay iframe instead of navigating to a sibling file that won't exist
@@ -2142,7 +2145,9 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
 </header>
 <main>
   <div class="pagehead">
-    <div><h1>Documents</h1><div class="sub">Local reviews under <code>${escapeHtml(root)}</code> — refresh with <code>seal gallery</code>.</div></div>
+    <div><h1>Documents</h1><div class="sub">${serve
+      ? `Live reviews under <code>${escapeHtml(root)}</code> — a card opens its review server (edits save to the sidecar).`
+      : `Local reviews under <code>${escapeHtml(root)}</code> — refresh with <code>seal gallery</code>.`}</div></div>
     <div class="spacer"></div>
     <div class="newwrap">
       <button class="btn primary" type="button" id="newdoc" aria-haspopup="true" aria-expanded="false">${GAL_ICN.plus}New document</button>
@@ -2200,11 +2205,7 @@ ${bundle ? `<div class="viewer" id="viewer" hidden>
 </script>
 </body></html>`;
 }
-function cmdGallery() {
-  const pos = process.argv[3] && !process.argv[3].startsWith('-') ? process.argv[3] : null;
-  const root = resolve(pos || '.');
-  try { if (!statSync(root).isDirectory()) die(`not a directory: ${root}`); }
-  catch { die(`not a directory: ${root}`); }
+function scanGalleryEntries(root) {
   const entries = [];
   for (const sp of scanSidecars(root)) {
     const e = galleryEntry(sp);
@@ -2212,6 +2213,95 @@ function cmdGallery() {
     else console.error(`seal: skipping unreadable sidecar ${sp}`);
   }
   entries.sort((a, b) => String(b.updated || '').localeCompare(String(a.updated || '')));
+  return entries;
+}
+// gallery --serve: a loopback hub. GET / rescans and serves the gallery; a card
+// links to /open/<idx>, which lazily spawns (or reuses) a `seal serve` child for
+// that doc and 302s to its live URL — so a click lands on the LIVE review, not a
+// frozen export. Children die with the hub.
+function cmdGalleryServe(root) {
+  let port = parseInt(arg('port') || '4400', 10);
+  const kids = new Map();   // sidecar path → { child, url, starting }
+  function ensureServe(e) {
+    const k = kids.get(e.sidecar);
+    if (k && k.child.exitCode == null) return k.starting;
+    const child = spawn(process.execPath, [ENGINE, 'serve', '--in', e.doc], {
+      stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CI: '1' },
+    });
+    const rec = { child, url: null };
+    rec.starting = new Promise((res, rej) => {
+      const timer = setTimeout(() => { rej(new Error('review server did not start within 15s')); try { child.kill(); } catch {} }, 15000);
+      let buf = '';
+      child.stdout.on('data', (c) => {
+        buf += c;
+        let nl;
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+          if (!line.startsWith('SEAL_EVENT ')) continue;
+          try {
+            const ev = JSON.parse(line.slice('SEAL_EVENT '.length));
+            if (ev.type === 'serve_started' && ev.url) { clearTimeout(timer); rec.url = ev.url; res(ev.url); }
+          } catch { /* partial/foreign line */ }
+        }
+      });
+      child.on('exit', () => { clearTimeout(timer); kids.delete(e.sidecar); if (!rec.url) rej(new Error('review server exited before it was ready')); });
+    });
+    rec.starting.catch(() => {});   // handled per-request; avoid unhandled-rejection crash
+    kids.set(e.sidecar, rec);
+    return rec.starting;
+  }
+  const server = createServer(async (req, res) => {
+    try {
+      if (req.method !== 'GET') { res.writeHead(405).end(); return; }
+      const url = new URL(req.url, 'http://127.0.0.1');
+      if (url.pathname === '/') {
+        const entries = scanGalleryEntries(root);
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+          .end(buildGalleryPage(entries, root, join(root, 'gallery.review.html'), { serve: true }));
+        return;
+      }
+      const m = url.pathname.match(/^\/open\/(\d+)$/);
+      if (m) {
+        // resolve the index against a FRESH scan (same sort as the page render);
+        // indices come from the page, never raw paths — no traversal surface.
+        const e = scanGalleryEntries(root)[Number(m[1])];
+        if (!e) { res.writeHead(404, { 'content-type': 'text/plain' }).end('unknown document — reload the gallery'); return; }
+        const u = await ensureServe(e);
+        res.writeHead(302, { location: u }).end();
+        return;
+      }
+      res.writeHead(404).end();
+    } catch (err) {
+      res.writeHead(502, { 'content-type': 'text/plain' }).end('could not start the review server: ' + String(err.message || err));
+    }
+  });
+  const shutdown = () => { for (const { child } of kids.values()) { try { child.kill(); } catch {} } process.exit(0); };
+  for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, shutdown);
+  server.on('error', (err) => {
+    if (err && err.code === 'EADDRINUSE') {
+      const next = port + 1;
+      console.error(`seal gallery — port ${port} busy, trying ${next}…`);
+      port = next;
+      server.listen(port, '127.0.0.1');
+    } else { die(String(err && err.message || err)); }
+  });
+  server.listen(port, '127.0.0.1', () => {
+    const u = `http://127.0.0.1:${port}/`;
+    console.error(`seal gallery — live hub at ${u}  (loopback only; Ctrl-C stops it and every review it opened)`);
+    out({ ok: true, action: 'gallery', mode: 'serve', url: u, root });
+    if (flag('open')) {
+      const cmd = process.platform === 'darwin' ? ['open', [u]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', u]] : ['xdg-open', [u]];
+      try { spawn(cmd[0], cmd[1], { detached: true, stdio: 'ignore' }).unref(); } catch {}
+    }
+  });
+}
+function cmdGallery() {
+  const pos = process.argv[3] && !process.argv[3].startsWith('-') ? process.argv[3] : null;
+  const root = resolve(pos || '.');
+  try { if (!statSync(root).isDirectory()) die(`not a directory: ${root}`); }
+  catch { die(`not a directory: ${root}`); }
+  if (flag('serve')) return cmdGalleryServe(root);
+  const entries = scanGalleryEntries(root);
   const bundle = flag('bundle');
   if (bundle) {
     let i = 0;
@@ -2250,6 +2340,8 @@ Everyday:
   resolve   --id ID   (alias: dismiss)      reopen --id ID
   status    comments + anchors      [--json]
   gallery   one page listing every review under a directory  [dir] [--out f.html] [--open]
+            --serve runs a live hub: each card starts/reuses that doc's live
+            review server (seal serve) and redirects to it  [--port N]
             --bundle embeds the review pages INTO the gallery (one portable file:
             cards open in an overlay — works as a claude.ai artifact, attachment, …)
 
@@ -2302,7 +2394,7 @@ const COMMAND_FLAGS = {
   reopen: { value: ['id', ...RENDER_V], bool: RENDER_B },
   accept: { value: ['id', ...RENDER_V], bool: RENDER_B },
   render: { value: RENDER_V, bool: RENDER_B },
-  gallery: { value: ['out'], bool: ['open', 'bundle'] },
+  gallery: { value: ['out', 'port'], bool: ['open', 'bundle', 'serve'] },
   summary: { value: ['role', 'file', 'json', ...RENDER_V], bool: RENDER_B },
   pending: { value: [], bool: ['json'] },
   commit: { value: ['message', 'm'], bool: ['push'] },
