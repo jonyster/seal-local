@@ -54,4 +54,12 @@ test('serve page shows Reply on open cards; /api/reply threads and re-renders', 
   assert.equal(d.ok, true);
   html = await (await fetch(base + '/')).text();
   assert.ok(!html.includes(`data-reply="${c.id}"`), 'resolved card no longer offers Reply');
+
+  // …but a resolved card DOES offer Reopen (hosted parity), and it round-trips
+  assert.ok(html.includes(`data-reopen="${c.id}"`), 'resolved card offers Reopen');
+  const ro = await post('/api/reopen', { id: c.id });
+  assert.equal(ro.ok, true);
+  html = await (await fetch(base + '/')).text();
+  assert.ok(html.includes(`data-reply="${c.id}"`), 'reopened card offers Reply again');
+  assert.ok(!html.includes(`data-reopen="${c.id}"`), 'reopened card no longer offers Reopen');
 }));

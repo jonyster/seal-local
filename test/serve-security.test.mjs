@@ -73,6 +73,11 @@ test('a cross-site Sec-Fetch-Site is rejected (CSRF)', () => withServe(async ({ 
   assert.equal(r.status, 403);
 }));
 
+test('a same-site Sec-Fetch-Site is allowed (gallery hub redirects across loopback ports)', () => withServe(async ({ base }) => {
+  const r = await fetch(base + '/api/state', { headers: { 'sec-fetch-site': 'same-site' } });
+  assert.equal(r.status, 200);
+}));
+
 test('a foreign Host header is rejected (DNS-rebind defense)', () => withServe(async ({ port }) => {
   assert.equal(await rawStatus(port, 'evil.example.com'), 403);
   assert.equal(await rawStatus(port, `127.0.0.1:${port}`), 200); // loopback Host still OK
