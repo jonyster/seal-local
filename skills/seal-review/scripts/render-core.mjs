@@ -102,6 +102,27 @@ export function renderInline(text) {
     codeSpans.push(renderMath(tex.replace(/\\\$/g, '$'), false));
     return token;
   });
+  // Raw inline HTML (common in agent/README output): render a small whitelist as
+  // placeholders so it survives escaping, strip pure-layout containers, and decode
+  // entities so "&nbsp;" reads as a space. Anything not whitelisted still escapes
+  // to visible text. Attributes are dropped (href/src re-emitted via safeUrl only),
+  // so no style/event handlers pass through.
+  const keepHtml = (h) => { const token = ` CODE${codeSpans.length} `; codeSpans.push(h); return token; };
+  out = out.replace(/<!--[\s\S]*?-->/g, '');
+  out = out.replace(/<br\s*\/?>/gi, () => keepHtml('<br>'));
+  out = out.replace(/<(\/?)(sub|sup|kbd|ins|u|s|b|i|em|strong|del|small|mark)>/gi,
+    (m, close, tag) => keepHtml(`<${close}${tag.toLowerCase()}>`));
+  out = out.replace(/<a\s[^>]*href=(["'])(.*?)\1[^>]*>/gi,
+    (m, q, url) => keepHtml(`<a href="${escapeHtml(safeUrl(url))}">`));
+  out = out.replace(/<\/a>/gi, () => keepHtml('</a>'));
+  out = out.replace(/<img\s[^>]*src=(["'])(.*?)\1[^>]*\/?>/gi, (m, q, src) => {
+    const alt = (m.match(/alt=(["'])(.*?)\1/i) || [, , ''])[2];
+    return keepHtml(/^https?:/i.test(src.trim())
+      ? `<span class="img-blocked" title="remote image not loaded (offline-safe)">🖼 ${escapeHtml(alt || src)}</span>`
+      : `<img src="${escapeHtml(safeUrl(src))}" alt="${escapeHtml(alt)}">`);
+  });
+  out = out.replace(/<\/?(?:div|center|span|p|font|section|figure|figcaption|picture|source|details|summary)\b[^>]*>/gi, '');
+  out = decodeEntities(out);
   out = escapeHtml(out);
   // Block REMOTE images — a live <img src=http…> would make the "self-contained,
   // zero-network" page phone home on open. Allow only data:/relative sources.
@@ -124,12 +145,13 @@ export function renderMarkdown(md) {
   return mdBlockHtml(md).map((b, n) => addBlockId(b, n)).join('\n');
 }
 
-// Top-level block HTML strings in document order. Array index === blk-N. This is
-// the single source of truth for block segmentation; renderMarkdown and
-// markdownBlocks both build on it so blk ids always line up.
-function mdBlockHtml(md) {
+// Top-level blocks in document order, each { html, src } where src is the exact
+// source markdown for that block. Array index === blk-N. This is the single source
+// of truth for block segmentation; mdBlockHtml, renderMarkdown, renderDocBody and
+// markdownBlocks all build on it so blk ids (and data-md round-trips) always line up.
+function mdBlockSegs(md) {
   const lines = md.split('\n');
-  const html = [];
+  const segs = [];
   let i = 0;
   const isBlank = (l) => l.trim() === '';
   function parseTableRow(line) {
@@ -189,6 +211,8 @@ function mdBlockHtml(md) {
   while (i < lines.length) {
     let line = lines[i];
     if (isBlank(line)) { i++; continue; }
+    const start = i;
+    const push = (h) => segs.push({ html: h, src: lines.slice(start, i).join('\n') });
     const fence = line.match(/^(\s*)(`{3,}|~{3,})(.*)$/);
     if (fence) {
       const marker = fence[2][0]; const fenceLen = fence[2].length; const lang = fence[3].trim().split(/\s+/)[0];
@@ -198,33 +222,33 @@ function mdBlockHtml(md) {
         if (close && close[2][0] === marker && close[2].length >= fenceLen) { i++; break; }
         code.push(lines[i]); i++;
       }
-      if (/^mermaid$/i.test(lang)) { html.push(`<pre class="mermaid">${escapeHtml(code.join('\n'))}</pre>`); continue; }
-      if (/^(math|latex|tex)$/i.test(lang)) { html.push(renderMath(code.join('\n').trim(), true)); continue; }
+      if (/^mermaid$/i.test(lang)) { push(`<pre class="mermaid">${escapeHtml(code.join('\n'))}</pre>`); continue; }
+      if (/^(math|latex|tex)$/i.test(lang)) { push(renderMath(code.join('\n').trim(), true)); continue; }
       const cls = lang ? ` class="language-${escapeHtml(lang)}"` : '';
-      html.push(`<pre><code${cls}>${escapeHtml(code.join('\n'))}</code></pre>`); continue;
+      push(`<pre><code${cls}>${escapeHtml(code.join('\n'))}</code></pre>`); continue;
     }
     if (/^\s*\$\$/.test(line)) {
       const body = line.replace(/^\s*\$\$/, '');
       const single = body.match(/^(.*?)\$\$\s*$/);            // single-line $$ x $$
-      if (single && single[1].trim()) { html.push(renderMath(single[1].trim(), true)); i++; continue; }
+      if (single && single[1].trim()) { i++; push(renderMath(single[1].trim(), true)); continue; }
       const buf = body.trim() ? [body] : []; i++;             // multi-line until closing $$
       while (i < lines.length) {
         const close = lines[i].match(/^(.*?)\$\$\s*$/);
         if (close) { if (close[1].trim()) buf.push(close[1]); i++; break; }
         buf.push(lines[i]); i++;
       }
-      html.push(renderMath(buf.join('\n').trim(), true)); continue;
+      push(renderMath(buf.join('\n').trim(), true)); continue;
     }
     const heading = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/);
-    if (heading) { html.push(`<h${heading[1].length}>${renderInline(heading[2])}</h${heading[1].length}>`); i++; continue; }
-    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { html.push('<hr>'); i++; continue; }
+    if (heading) { i++; push(`<h${heading[1].length}>${renderInline(heading[2])}</h${heading[1].length}>`); continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { i++; push('<hr>'); continue; }
     if (/^\s*>\s?/.test(line)) {
       const quoted = [];
       while (i < lines.length && (/^\s*>\s?/.test(lines[i]) || (!isBlank(lines[i]) && quoted.length))) {
         if (isBlank(lines[i])) break;
         quoted.push(lines[i].replace(/^\s*>\s?/, '')); i++;
       }
-      html.push(`<blockquote>${renderMarkdown(quoted.join('\n'))}</blockquote>`); continue;
+      push(`<blockquote>${renderMarkdown(quoted.join('\n'))}</blockquote>`); continue;
     }
     if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
       const header = parseTableRow(line);
@@ -238,9 +262,9 @@ function mdBlockHtml(md) {
       header.forEach((h, cidx) => { const a = aligns[cidx] ? ` style="text-align:${aligns[cidx]}"` : ''; t += `<th${a}>${renderInline(h)}</th>`; });
       t += '</tr></thead><tbody>';
       for (const r of rows) { t += '<tr>'; for (let cc = 0; cc < header.length; cc++) { const a = aligns[cc] ? ` style="text-align:${aligns[cc]}"` : ''; t += `<td${a}>${renderInline(r[cc] !== undefined ? r[cc] : '')}</td>`; } t += '</tr>'; }
-      t += '</tbody></table>'; html.push(t); continue;
+      t += '</tbody></table>'; push(t); continue;
     }
-    if (/^(\s*)([-*+]|\d+[.)])\s+/.test(line)) { const { html: lh, next } = parseList(i); html.push(lh); i = next; continue; }
+    if (/^(\s*)([-*+]|\d+[.)])\s+/.test(line)) { const { html: lh, next } = parseList(i); i = next; push(lh); continue; }
     const para = [];
     while (i < lines.length && !isBlank(lines[i])) {
       const l = lines[i];
@@ -255,11 +279,15 @@ function mdBlockHtml(md) {
     }
     if (para.length) {
       const joined = para.map((p) => p.replace(/ {2,}$/, ' BR ')).join('\n');
-      html.push(`<p>${renderInline(joined).replace(/ BR \n/g, '<br>\n')}</p>`);
+      push(`<p>${renderInline(joined).replace(/ BR \n/g, '<br>\n')}</p>`);
     }
   }
-  return html;
+  return segs;
 }
+
+// Backward-compatible view: just the rendered HTML per block (renderMarkdown +
+// markdownBlocks consume this and are unaffected by the src tracking above).
+function mdBlockHtml(md) { return mdBlockSegs(md).map((s) => s.html); }
 
 // Top-level blocks with their blk-N id and plain text. Same segmentation as
 // renderMarkdown, so blk ids always match the rendered anchors. Used to give a
@@ -276,6 +304,33 @@ export function markdownBlocks(md) {
 function addBlockId(block, n) {
   return block.replace(/^(\s*)<([a-z0-9]+)(\s|>)/i, (m, ws, tag, rest) =>
     `${ws}<${tag} id="blk-${n}"${rest === '>' ? '>' : rest}`);
+}
+
+// Inject id="blk-N" + extra attributes into the first tag of a rendered block.
+function addBlockAttrs(block, n, extra) {
+  return block.replace(/^(\s*)<([a-z0-9]+)(\s|>)/i, (m, ws, tag, rest) =>
+    `${ws}<${tag} id="blk-${n}"${extra}${rest === '>' ? '>' : rest}`);
+}
+
+// A block is inline-editable (owner Edit mode) when it's a heading or a single-line
+// paragraph — lists/tables/code/blockquotes round-trip poorly from contenteditable, so
+// they keep their original markdown (data-md) on save.
+function isEditableBlock(md) {
+  const t = md.trim();
+  return /^#{1,6}\s/.test(md) ||
+    (!/\n/.test(md) && t.length > 0 && !/^\s*([-*+]\s|\d+[.)]\s|>|\||`{3}|~{3}|#{1,6}(?!\s))/.test(t));
+}
+
+// Render the doc body block-by-block, tagging each top-level block with its source
+// markdown (data-md) and marking headings/single-line paragraphs inline-editable
+// (data-editable="1"). The client rebuilds full-doc markdown from data-md — swapping
+// only the blocks the owner edited — and POSTs it to /api/doc. Kept separate from
+// renderMarkdown so its unit contract (and nested blockquote rendering) stay untouched.
+export function renderDocBody(md) {
+  return mdBlockSegs(md).map((b, n) => {
+    const editable = isEditableBlock(b.src) ? ' data-editable="1"' : '';
+    return addBlockAttrs(b.html, n, ` data-md="${escapeHtml(b.src)}"${editable}`);
+  }).join('\n');
 }
 
 export function deriveSummary(md, wordCount) {
@@ -409,7 +464,11 @@ function cardActions(c) {
   // accepted is terminal: the suggestion is already in the doc. Show that on any
   // status (a reopened-after-accept comment must not re-offer a broken Accept).
   if (c.accepted) return '<div class="cacc">✓ applied to the document</div>';
-  if (c.status === 'resolved') return '';
+  // Resolved comments keep a Reopen affordance (hosted parity) so a dismissal is
+  // reversible from the page, not only via the CLI. Static export stays button-free.
+  if (c.status === 'resolved') return RENDER_MODE === 'serve'
+    ? `<div class="cactions owneract"><button class="btn ghost tiny" data-reopen="${escapeHtml(c.id)}">Reopen</button></div>`
+    : '';
   const accept = c.suggestion != null ? `<button class="btn primary tiny" data-accept="${escapeHtml(c.id)}">Accept</button>` : '';
   // Reply threads through the existing POST /api/reply — live server only (the
   // static export has no server to save to, so its markup stays unchanged).
@@ -520,6 +579,7 @@ export function renderReviewPage({
   curatedRoles = [], reviewerRole = '', people = [],
   canCommit = false, gitRemote = null, autoCommit = false, dirty = false, unshared = false, canPR = false, changes = null,
   mdRaw, contentHash, wordCount, comments = [], renderedAt = '', mode = 'static', token = '', generic = false,
+  localApp = false, hubUrl = null,
 }) {
   title = decodeEntities(title);   // "# &nbsp;X" → space, not a literal "&nbsp;"
   RENDER_MODE = mode;              // let cardActions() distinguish serve vs static export
@@ -532,7 +592,7 @@ export function renderReviewPage({
   const suggestions = comms.filter((c) => c.suggestion != null);
   const plainComments = comms.filter((c) => c.suggestion == null);
 
-  const fullHtml = renderMarkdown(mdRaw);
+  const fullHtml = renderDocBody(mdRaw);
 
   // http(s) url → open it (GitHub). Otherwise a button that reveals doc.md in the OS
   // file manager (browsers block file:// nav, so a plain link wouldn't work).
@@ -662,7 +722,7 @@ export function renderReviewPage({
     docPath, enginePath, srcName, mode, wordCount, contentHash,
     people: Array.isArray(people) ? people : [],
     taxonomy: taxonomy.map((t) => ({ slug: t.slug, label: t.label })),
-    canCommit, gitRemote, autoCommit, dirty, unshared, canPR, token,
+    canCommit, gitRemote, autoCommit, dirty, unshared, canPR, token, localApp,
   }).replace(/</g, '\\u003c');
 
   return `<!DOCTYPE html><html lang="en" data-theme="dark"><head>
@@ -684,6 +744,9 @@ export function renderReviewPage({
   .chrome{position:sticky;top:0;z-index:50;background:var(--panel-2)}
   header.top{background:var(--panel-2);border-bottom:1px solid var(--line);position:relative;z-index:50}
   header.top .row{display:flex;align-items:center;gap:12px;padding:8px 16px;flex-wrap:wrap}
+  .backdocs{display:inline-flex;align-items:center;gap:5px;text-decoration:none;color:var(--muted);font-size:13px;font-weight:600;padding:5px 10px 5px 7px;border:1px solid var(--line-strong);border-radius:var(--r-md);margin-right:6px;transition:background var(--t-fast,.15s),color var(--t-fast,.15s)}
+  .backdocs:hover{background:var(--fill);color:var(--ink-soft)}
+  .backdocs svg{width:15px;height:15px}
   .logo{display:flex;align-items:center;gap:8px;font-weight:600;font-size:16px;color:var(--ink);letter-spacing:-.01em;text-decoration:none;cursor:pointer}
   .logo:hover{opacity:.8}
   .seal-mark{display:inline-flex;align-items:center;justify-content:center;color:var(--seal)}
@@ -844,6 +907,7 @@ export function renderReviewPage({
   mark.cmt-hl:hover,mark.cmt-hl.active{background:#f7d98a}
   :root[data-theme="dark"] mark.cmt-hl{background:#5a4a1e;border-bottom-color:#caa23f;color:#f4f5f9}
   :root[data-theme="dark"] mark.cmt-hl:hover,:root[data-theme="dark"] mark.cmt-hl.active{background:#7a6526}
+  body.view-ide mark.cmt-hl{border-bottom:2px solid var(--amber)}   /* hosted parity: amber underline in the 3-panel view */
   .anchor{scroll-margin-top:120px}.blk{position:relative}
   .page [id^="blk-"]{scroll-margin-top:120px}
   /* ponytail: summary->doc provenance jump */
@@ -855,6 +919,17 @@ export function renderReviewPage({
   .page [id^="blk-"].blk-ref::before{content:"";position:absolute;left:-14px;top:.25em;bottom:.25em;width:3px;border-radius:2px;background:var(--seal);opacity:.55}
   .page [id^="blk-"].blk-flash{animation:blkflash 1.5s ease}
   @keyframes blkflash{0%,100%{background:transparent}12%{background:var(--seal-soft)}}
+  /* inline block editor (serve + owner): edit headings/paragraphs in place, like sealmd.net */
+  body.editing-on #docBody [data-editable]{border-radius:5px;cursor:text;transition:background .12s ease,box-shadow .12s ease}
+  body.editing-on #docBody [data-editable]:hover{background:var(--fill)}
+  body.editing-on #docBody [data-editable][contenteditable="true"]:focus{outline:none;background:var(--paper);box-shadow:0 0 0 2px var(--violet-soft),0 0 0 3px var(--violet-ring)}
+  /* hover "+" inserter in the gap after each block (edit mode) — add a section right there */
+  .blk-add{display:none}
+  body.editing-on .blk-add{display:block;position:relative;height:12px;margin:1px 0;cursor:pointer}
+  body.editing-on .blk-add::before{content:"";position:absolute;left:0;right:0;top:50%;height:1px;background:var(--seal);opacity:0;transition:opacity .12s ease}
+  body.editing-on .blk-add::after{content:"+";position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:19px;height:19px;line-height:17px;text-align:center;border:1px solid var(--line);border-radius:50%;background:var(--paper);color:var(--muted);font-size:14px;opacity:0;transition:opacity .12s ease,color .12s ease,border-color .12s ease}
+  body.editing-on .blk-add:hover::before{opacity:.5}
+  body.editing-on .blk-add:hover::after{opacity:1;color:var(--seal);border-color:var(--seal)}
   /* summary surface */
   .summary .lead{font-size:18px;line-height:1.55;color:var(--ink);margin:16px 0 0;font-weight:400}
   .summary .lead b,.summary .lead strong{font-weight:600}
@@ -871,6 +946,13 @@ export function renderReviewPage({
   .summary .judge{background:var(--panel);border:0;border-left:2px solid var(--sev-high);border-radius:var(--r-sm);padding:12px 14px;margin-top:14px;color:var(--ink-soft);font-size:14px;line-height:1.55;display:flex;gap:10px;align-items:flex-start}
   .summary .judge .ji{flex-shrink:0;width:7px;height:7px;border-radius:50%;background:var(--sev-high);margin-top:7px}
   .summary .judge b,.summary .judge strong{color:var(--ink);font-weight:600}
+  /* 3-panel view: "Your call to make" reads as amber, not severity-red (hosted parity) */
+  body.view-ide .summary .judge{border-left-color:var(--amber)}
+  body.view-ide .summary .judge .ji{background:var(--amber)}
+  /* 3-panel view is narrow: stack each key decision (label above value) instead of the
+     two-column label→value split used at full width (hosted parity) */
+  body.view-ide .summary ul.keys li{flex-wrap:wrap}
+  body.view-ide .summary ul.keys li .kk{min-width:0;flex:0 0 auto}
   .summary .meta2{font-size:12px;color:var(--muted);margin-top:24px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   .summary .meta2 .sep{color:var(--line-strong)}
   .rsecs{margin-top:4px}
@@ -995,6 +1077,8 @@ export function renderReviewPage({
   .card .who-sub{font-size:11px;color:var(--muted)}
   .card .ctype{margin-left:auto;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;padding:2px 8px;border-radius:var(--r-sm);background:var(--panel);color:var(--muted)}
   .card .ctype.suggest{background:var(--seal-soft);color:var(--seal)}
+  /* 3-panel view: the type tag is plain uppercase text, not a filled pill (hosted parity) */
+  body.view-ide #cards .ctype{background:transparent;padding:0;font-size:10px;font-weight:700;color:var(--muted)}
   .card .quoted{font-size:11px;color:var(--muted);border-left:2px solid var(--line);padding:2px 0 2px 8px;margin:4px 0 8px;line-height:1.4;max-height:48px;overflow:hidden}
   .card .ctext{font-size:13px;color:var(--ink-soft);line-height:1.55}
   .card .body{font-size:13px;color:var(--ink-soft);line-height:1.5}
@@ -1013,6 +1097,13 @@ export function renderReviewPage({
   .sg-prop{font-size:14px;color:var(--ink);background:var(--violet-soft);border-radius:7px;padding:7px 10px}
   .sg-arrow{color:var(--violet);font-weight:700;margin-right:4px}
   .sg-disp{font-size:12.5px;color:var(--ink-soft);margin-top:6px}
+  /* 3-panel view (hosted parity): the rail has no always-on composer — you comment by
+     selecting text in the doc (the floating composer). It only appears here if a quote
+     is pinned into the rail. The whole-document hint is hidden with it. */
+  body.view-ide #paneComments .cmt-compose{display:none}
+  body.view-ide #paneComments .cmt-compose:has(#cmtQuote:not([hidden])){display:block}
+  body.view-ide #paneComments .cmt-summary-hint{display:none}
+  body.view-ide #paneComments .cmt-compose textarea{min-height:40px}
   /* full-doc Google-Docs margin notes */
   body.view-full #paneComments .cmt-compose,body.view-full #paneComments #railEmpty{display:none}
   body.view-full #paneComments .sg-sec{position:relative;z-index:7;margin-bottom:10px}
@@ -1022,6 +1113,24 @@ export function renderReviewPage({
   .card.flash{animation:cardflash 1s ease}
   @keyframes cardflash{0%,100%{box-shadow:var(--shadow-card)}25%{box-shadow:0 0 0 2px var(--seal)}}
   /* footer / jump / toast / composer */
+  /* header ··· More menu */
+  .hmenu{position:relative}
+  #moreBtn{font-size:16px;line-height:1;letter-spacing:1px;padding:6px 10px}
+  .hm-list{position:absolute;top:calc(100% + 4px);right:0;z-index:60;min-width:210px;background:var(--paper);border:1px solid var(--line-strong);border-radius:var(--r-md);box-shadow:var(--shadow-pop,0 6px 20px rgba(4,4,52,.12));padding:5px;display:flex;flex-direction:column;gap:1px}
+  .hm-list[hidden]{display:none}
+  .hm-list button{display:flex;align-items:center;justify-content:space-between;gap:12px;text-align:left;background:transparent;border:0;color:var(--ink);font:inherit;font-size:13px;cursor:pointer;padding:8px 10px;border-radius:var(--r-sm)}
+  .hm-list button:hover{background:var(--fill)}
+  .hm-list kbd{font-family:inherit;font-size:11px;color:var(--muted);background:var(--fill);border-radius:4px;padding:1px 5px}
+  /* ⌘K command palette */
+  .cmdk{position:fixed;inset:0;z-index:300;background:rgba(4,4,20,.42);display:flex;align-items:flex-start;justify-content:center;padding-top:14vh}
+  .cmdk[hidden]{display:none}
+  .cmdk-box{width:min(560px,92vw);background:var(--paper);border:1px solid var(--line-strong);border-radius:var(--r-lg);box-shadow:var(--shadow-pop,0 20px 60px rgba(4,4,52,.4));overflow:hidden}
+  #cmdkInput{width:100%;box-sizing:border-box;border:0;border-bottom:1px solid var(--line);background:transparent;color:var(--ink);font:inherit;font-size:15px;padding:15px 18px;outline:0}
+  .cmdk-list{max-height:min(52vh,420px);overflow-y:auto;padding:6px}
+  .cmdk-item{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:var(--r-sm);cursor:pointer;color:var(--ink);font-size:13.5px}
+  .cmdk-item .ci-cat{margin-left:auto;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+  .cmdk-item.sel,.cmdk-item:hover{background:var(--seal-soft);color:var(--seal-ink,var(--seal))}
+  .cmdk-empty{padding:16px 14px;color:var(--muted);font-size:13px}
   .offline-banner{position:fixed;top:0;left:0;right:0;z-index:200;background:#b3261e;color:#fff;text-align:center;padding:7px 14px;font-size:12.5px;font-weight:600;box-shadow:var(--shadow-card)}
   .offline-banner code{background:rgba(255,255,255,.18);border-radius:3px;padding:0 4px}
   .opt-pending{opacity:.6}
@@ -1061,6 +1170,34 @@ export function renderReviewPage({
   .static-act-note code{font-size:11px;background:var(--fill);border:1px solid var(--line);border-radius:4px;padding:0 4px}
   body.can-edit .static-act-note{display:none}
   .cacc{font-size:11px;color:var(--ins);margin-top:8px;font-weight:600}
+  /* in-page inline editor toggle (serve + owner only) — the ✎ Edit button flips the doc
+     into block-by-block contenteditable editing (body.editing-on), like sealmd.net */
+  .editdoc{display:none;position:absolute;top:10px;left:10px;z-index:6;align-items:center;gap:5px;padding:4px 10px;font:inherit;font-size:12px;font-weight:600;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--muted);cursor:pointer;opacity:.5;transition:opacity .12s,color .12s,background .12s,border-color .12s}
+  body.can-edit .editdoc{display:inline-flex}
+  .page:hover .editdoc,.editdoc:focus-visible,body.editing-on .editdoc{opacity:1}
+  .editdoc:hover{color:var(--ink-soft);background:var(--fill)}
+  body.editing-on .editdoc{color:var(--seal);border-color:var(--seal-line);background:var(--seal-soft)}
+  /* Markdown source view (mode: Markdown) */
+  .docmd{display:none;flex-direction:column;gap:10px}
+  body.view-md #docBody{display:none}
+  body.view-md .docmd{display:flex}
+  body.view-md .editdoc{display:none}
+  .mdbar{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line);padding-bottom:8px}
+  .md-src{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;line-height:1.6;color:var(--ink-soft);tab-size:2}
+  /* substrip mode menu (Reviewing / Writing / Markdown) — hosted-style dropdown */
+  .modemenu{position:relative;margin-left:2px}
+  .mm-btn{display:inline-flex;align-items:center;gap:7px;background:transparent;border:0;color:var(--ink-soft);font:inherit;font-size:12.5px;font-weight:600;cursor:pointer;padding:5px 8px;border-radius:var(--r-sm)}
+  .mm-btn:hover{background:var(--fill)}
+  .mm-dot{width:7px;height:7px;border-radius:50%;background:var(--seal)}
+  body.view-md .mm-dot,body.editing-on .mm-dot{background:var(--amber)}
+  .mm-caret{width:14px;height:14px;color:var(--muted)}
+  .mm-list{position:absolute;top:calc(100% + 4px);left:0;z-index:40;min-width:230px;background:var(--paper);border:1px solid var(--line-strong);border-radius:var(--r-md);box-shadow:var(--shadow-pop,0 6px 20px rgba(4,4,52,.12));padding:5px;display:flex;flex-direction:column;gap:1px}
+  .mm-list[hidden]{display:none}   /* [hidden] must win over the explicit display */
+  .mm-list button{display:flex;flex-direction:column;align-items:flex-start;gap:1px;text-align:left;background:transparent;border:0;color:var(--ink);font:inherit;font-size:13px;font-weight:600;cursor:pointer;padding:8px 10px;border-radius:var(--r-sm)}
+  .mm-list button small{font-weight:400;font-size:11.5px;color:var(--muted)}
+  .mm-list button:hover{background:var(--fill)}
+  .mm-list button.on{background:var(--seal-soft);color:var(--seal-ink,var(--seal))}
+  .mm-list button.on small{color:var(--seal-ink,var(--seal));opacity:.8}
   /* inline reply composer (serve mode) — matches the selection composer inputs */
   .replybox{margin-top:8px}
   .replybox[hidden]{display:none}
@@ -1143,6 +1280,7 @@ export function renderReviewPage({
 <div class="chrome" id="chrome">
   <header class="top">
     <div class="row">
+      ${hubUrl ? `<a class="backdocs" href="${escapeHtml(hubUrl)}" title="Back to Documents (⌘[)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>Documents</a>` : ''}
       <a class="logo" href="https://sealmd.net" target="_blank" rel="noopener" title="Seal — sealmd.net"><span class="seal-mark">${SEAL_SVG}</span> Seal</a>
       <div class="titlewrap">
         <div class="doctitle" id="docTitle" title="${escapeHtml(title)}">${escapeHtml(title)}</div>
@@ -1154,6 +1292,16 @@ export function renderReviewPage({
       ${(!gitRemote && canCommit) ? `<button class="ghost" id="needRemote" title="This repo has no remote — add one (or paste a repo) to share">↗ Add a repo to share</button>` : ''}
       <button class="ghost" id="shareBtn" title="Share this review">↗ Share</button>
       <button class="ghost" id="themeBtn" title="Toggle theme">◐</button>
+      ${mode === 'serve' ? `<div class="hmenu" id="moreMenu">
+        <button class="ghost" id="moreBtn" type="button" aria-haspopup="true" aria-expanded="false" title="More" aria-label="More actions">···</button>
+        <div class="hm-list" id="moreList" role="menu" hidden>
+          <button data-act="cmdk" role="menuitem">Command palette<kbd>⌘K</kbd></button>
+          <button data-act="copypath" role="menuitem">Copy document path</button>
+          <button data-act="copymd" role="menuitem">Copy Markdown source</button>
+          ${canCommit ? '<button data-act="commit" role="menuitem">Commit &amp; push</button>' : ''}
+          <button data-act="reload" role="menuitem">Reload</button>
+        </div>
+      </div>` : ''}
       <span class="src" title="${mode === 'serve' ? 'local server, loopback-only + token-authenticated' : 'this file makes no network calls'}">🔒 ${mode === 'serve' ? 'local' : 'offline'}</span>
     </div>
     <div class="substrip">
@@ -1175,7 +1323,14 @@ export function renderReviewPage({
       <button data-view="summary" class="on">Summary</button>
       <button data-view="full">Full doc</button>
     </div>
-    <span class="mb-desc" id="modeBannerDesc">${mode === 'serve' ? '— live review · edits save to the sidecar.' : '— read-only export.'}</span>
+    ${mode === 'serve' ? `<div class="modemenu" id="modeMenu">
+      <button class="mm-btn" id="mmBtn" type="button" aria-haspopup="true" aria-expanded="false"><span class="mm-dot"></span><span id="mmLabel">Reviewing</span><svg class="mm-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+      <div class="mm-list" id="mmList" role="menu" hidden>
+        <button data-mode="review" role="menuitem" class="on">Reviewing<small>Comment &amp; suggest on the document</small></button>
+        <button data-mode="write" role="menuitem">Writing<small>Edit the document text</small></button>
+        <button data-mode="markdown" role="menuitem">Markdown<small>Read the raw .md source</small></button>
+      </div>
+    </div>` : `<span class="mb-desc" id="modeBannerDesc">— read-only export.</span>`}
   </div>
 </div>
 
@@ -1183,7 +1338,7 @@ export function renderReviewPage({
   <div class="canvas-area">
     <div class="pagecol">
       <section class="summary" id="docSummary"><button class="ide-max" data-max="summary" type="button" aria-label="Expand summary panel" title="Expand / restore panel (Esc)"><svg class="mx-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg><svg class="mn-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></svg><span class="ide-max-lbl">Exit full screen</span></button>${summaryHtml}</section>
-      <article class="page" id="page"><button class="ide-max" data-max="doc" type="button" aria-label="Expand document panel" title="Expand / restore panel (Esc)"><svg class="mx-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg><svg class="mn-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></svg><span class="ide-max-lbl">Exit full screen</span></button>${fullHtml}</article>
+      <article class="page" id="page"><button class="ide-max" data-max="doc" type="button" aria-label="Expand document panel" title="Expand / restore panel (Esc)"><svg class="mx-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg><svg class="mn-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></svg><span class="ide-max-lbl">Exit full screen</span></button>${mode === 'serve' ? '<button class="editdoc" id="editDoc" type="button" title="Edit the document inline">✎ Edit</button><div class="docmd" id="docMd" hidden><div class="mdbar"><span>Raw Markdown source</span><span class="spacer"></span><button class="btn ghost tiny" id="mdCopy" type="button">Copy</button></div><pre class="md-src" id="mdSrc"></pre></div>' : ''}<div class="docbody" id="docBody">${fullHtml}</div></article>
       <div class="ide-rz" data-rz="sum" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Resize summary panel"></div>
     </div>
     <aside class="rail">
@@ -1228,6 +1383,7 @@ export function renderReviewPage({
 
 <div class="offline-banner" id="offlineBanner" hidden>⚠ Disconnected from <code>seal serve</code> — comments, suggestions &amp; edits are paused until it reconnects.</div>
 <div class="toast" id="toast"></div>
+<div class="cmdk" id="cmdk" hidden><div class="cmdk-box"><input id="cmdkInput" type="text" placeholder="Type a command…" autocomplete="off" spellcheck="false"><div class="cmdk-list" id="cmdkList" role="listbox"></div></div></div>
 
 <div id="selbtn"><button data-act="comment">💬 Comment</button><button data-act="suggest">✎ Suggest</button></div>
 <div class="selcompose" id="selCompose" hidden>
@@ -1261,9 +1417,14 @@ function hasSummary(slug){return slug===SEAL.defaultSlug||!!SEAL.summaries[slug]
 // SECURITY: attach the per-session token to every same-origin /api/* call so the
 // server can reject anything that didn't originate from this page (CSRF defense).
 if(SEAL.token){const _f=window.fetch;window.fetch=(u,o)=>{o=o||{};if(typeof u==='string'&&u.startsWith('/api/')){o.headers={...(o.headers||{}),'x-seal-token':SEAL.token};}return _f(u,o);};}
+// Theme rides a COOKIE, not localStorage: every review server gets a fresh port and
+// localStorage is per-origin (port included), so the choice never stuck across docs.
+// Cookies ignore the port — one choice covers the hub and every review page.
 const root=document.documentElement, tk='seal-theme';
-try{const s=localStorage.getItem(tk); if(s) root.setAttribute('data-theme',s);}catch(e){}
-document.getElementById('themeBtn').onclick=()=>{const n=root.getAttribute('data-theme')==='dark'?'light':'dark';root.setAttribute('data-theme',n);try{localStorage.setItem(tk,n)}catch(e){}};
+function themeGet(){try{const m=document.cookie.match(/(?:^|; )seal-theme=(dark|light)/);if(m)return m[1];return localStorage.getItem(tk);}catch(e){return null;}}
+function themeSet(n){try{document.cookie='seal-theme='+n+';path=/;max-age=31536000';localStorage.setItem(tk,n);}catch(e){}}
+try{const s=themeGet(); if(s) root.setAttribute('data-theme',s);}catch(e){}
+document.getElementById('themeBtn').onclick=()=>{const n=root.getAttribute('data-theme')==='dark'?'light':'dark';root.setAttribute('data-theme',n);themeSet(n);};
 
 var body=document.body, page=document.getElementById('page'),
     cardsEl=document.getElementById('cards'), workspace=document.getElementById('workspace');
@@ -1442,18 +1603,21 @@ function showPasteCommand(label,near){
 function generateRoleLive(label,near){
   const {pick}=clearAfterPicker();if(!pick)return;
   const note=document.createElement('div');note.className='rolenote';
-  note.innerHTML='<span>Generating <b>'+escapeText(label)+'</b> summary with your local Claude — usually under a minute. Meanwhile you\\'re seeing <b>'+escapeText(labelFor(near))+'</b>.</span>';
+  note.innerHTML='<span class="sk-spin"></span><span>Generating the <b>'+escapeText(label)+'</b> summary — usually under a minute. Meanwhile you\\'re seeing <b>'+escapeText(labelFor(near))+'</b>.</span>';
   pick.after(note);
   const wrap=document.createElement('div');wrap.id='sumReady';wrap.innerHTML=summaryFor(near);
   pick.parentNode.appendChild(wrap);
   setActiveRole(near,label);
+  // On failure: the desktop app has its own AI, so a paste-into-Claude-Code fallback
+  // makes no sense there — just report the error (hosted behaves the same way).
+  const onFail=(msg)=>{note.remove();toast('Error: '+msg);if(!SEAL.localApp)showPasteCommand(label,near);else applyRole(near);};
   fetch('/api/role',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({role:label})})
     .then(r=>r.json())
     .then(j=>{
       if(j.ok){try{sessionStorage.setItem('seal-role',slugifyRole(label))}catch(e){}location.reload();}
-      else{note.remove();toast('Error: '+(j.error||'generation failed'));showPasteCommand(label,near);}
+      else onFail(j.error||'generation failed');
     })
-    .catch(e=>{note.remove();toast('Error: '+e.message);showPasteCommand(label,near);});
+    .catch(e=>onFail(e.message));
 }
 
 // The single role-switch entry point (reused by .rp-opt clicks and #lensForm submit).
@@ -1602,7 +1766,9 @@ function optCard(c){
     +'<div style="min-width:0"><div class="who-name">'+escapeText(c.author)+'</div><div class="who-sub">open</div></div>'
     +'<span class="ctype">comment</span></div>'
     +quoted+'<div class="ctext">'+escapeText(c.body)+'</div>'
-    +'<div class="cactions owneract"><button class="btn ghost tiny" data-dismiss="'+escapeText(c.id)+'">Dismiss</button></div>'
+    // 'data-repl'+'y=' split: the static export ships this JS source and pins that the
+    // literal string data-reply= never appears there (no Reply affordance offline).
+    +'<div class="cactions owneract"><button class="btn ghost tiny" data-repl'+'y="'+escapeText(c.id)+'">Reply</button><button class="btn ghost tiny" data-dismiss="'+escapeText(c.id)+'">Dismiss</button></div>'
     +'</div>';
 }
 function avLetters(n){return String(n||'?').trim().split(/\\s+/).map(w=>w[0]||'').join('').slice(0,2).toUpperCase()||'?';}
@@ -1624,6 +1790,7 @@ function confirmOpt(tmpId,realId){
       const mk=page&&page.querySelector('mark.cmt-hl[data-anchor="'+CSS.escape(tmpId)+'"]');if(mk)mk.setAttribute('data-anchor',realId);
     }
     const ds=el.querySelector('[data-dismiss]');if(ds)ds.setAttribute('data-dismiss',realId);
+    const rp=el.querySelector('[data-reply]');if(rp)rp.setAttribute('data-reply',realId);
   }
 }
 function removeOpt(tmpId){const el=document.getElementById('card-'+tmpId);if(el)el.remove();bumpCount(-1);
@@ -1654,6 +1821,9 @@ async function pingServe(){
     // Doc content OR a regenerated brief (summary_sig) → full reload so the Summary
     // view, role brief, drift badge, and SEAL.contentHash all update (liveRefresh
     // only swaps the Full-doc body + comments). Preserve pane + scroll across it.
+    // Don't reload while the owner is editing the doc — our own autosaves change the
+    // hash; adopt the new hash silently so we don't clobber the open editor.
+    if(body.classList.contains('editing-on')){ if(j){if(j.hash)SEEN_HASH=j.hash;if(j.summary_sig!=null)SEEN_SUM=j.summary_sig;} return; }
     if(j&&((j.hash&&j.hash!==SEEN_HASH)||(j.summary_sig!=null&&j.summary_sig!==SEEN_SUM))&&!document.hidden){
       SEEN_HASH=j.hash;SEEN_SUM=j.summary_sig;
       try{var _p=document.querySelector('#railSeg button.on');if(_p)sessionStorage.setItem('seal-pane',_p.dataset.pane);sessionStorage.setItem('seal-scroll',String(window.scrollY));}catch(_){}
@@ -1877,16 +2047,23 @@ function renderShare(){
         '<button class="btn ghost tiny" id="emailCmts">Email to owner</button></div></div>';
     html+='<div class="opt"><b>📄 Forward this file</b><p>This whole page is one HTML file — email or Slack the file itself. It opens offline, nothing to install. For a live page where everyone\\'s comments land in one place, run <code>seal serve</code> in the doc folder.</p></div>';
   }
-  // Public read-only link — one click in serve (POST /api/share; consent notice on
-  // first use, then silent). Static export falls back to the paste command.
+  // Public read-only share link. Needs a sealmd.net account, but only ONCE: the
+  // first "Get public link" opens the browser to sign in (Google or an email
+  // magic link) and stores a token in ~/.seal/token — every share after that is
+  // silent. So it's offered even in the desktop app.
   if(isServe){
-    html+='<div class="opt"><b>🔗 Public web link</b><p>Puts a read-only copy of the doc on sealmd.net for ~2 weeks — send the URL to anyone.</p>'+
+    const note = SEAL.localApp ? '<span class="sh-note"> First time: a browser tab opens to sign in once (Google or email) — then every link is one click.</span>' : '';
+    html+='<div class="opt"><b>🔗 Public web link</b><p>Puts a read-only copy of the doc on sealmd.net for ~2 weeks — send the URL to anyone.'+note+'</p>'+
       '<div id="shareLinkRow" class="sharebtns"><button class="btn primary tiny" id="shareLinkGo">Get public link</button></div></div>';
   }else{
     html+='<div class="opt"><b>🔗 Public web link</b><p>Puts a read-only copy of the doc on sealmd.net for ~2 weeks — send the URL to anyone. Needs <code>SEAL_API_TOKEN</code>. Run in your terminal or ask your agent:</p>'+
       '<div class="sharebtns"><code class="pastecmd">seal share</code><button class="btn ghost tiny" data-copycmd="seal share">Copy</button></div></div>';
   }
-  html+='<div class="opt"><b>🌐 Publish for real sign-off</b><p>When approvals matter: <code>seal publish</code> puts the doc on <a href="https://sealmd.net" target="_blank" rel="noopener">sealmd.net</a> — reviewers open one link, sign in once, and every approval is tied to a verified identity. No install for them.</p></div>';
+  // Identity-verified sign-off (Publish) is hosted-only and heavier — hide it in
+  // the desktop app to keep the local surface about sharing, not approval.
+  if(!SEAL.localApp){
+    html+='<div class="opt"><b>🌐 Publish for real sign-off</b><p>When approvals matter: <code>seal publish</code> puts the doc on <a href="https://sealmd.net" target="_blank" rel="noopener">sealmd.net</a> — reviewers open one link, sign in once, and every approval is tied to a verified identity. No install for them.</p></div>';
+  }
   b.innerHTML=html;
   const prGo=document.getElementById('prGo');
   if(prGo)prGo.onclick=async()=>{
@@ -2039,6 +2216,240 @@ document.getElementById('shareBtn').onclick=()=>{renderShare();shareDlg.hidden=f
 
 // ---- owner actions: accept suggestion / dismiss comment / edit the doc ----
 if(isServe)document.body.classList.add('can-edit');
+
+// ---- in-page INLINE editor: the ✎ Edit button flips the doc into block-by-block
+// contenteditable editing (like sealmd.net), not a raw-markdown textarea. Every top-level
+// block carries data-md (its source markdown); headings + single-line paragraphs also carry
+// data-editable and become contenteditable in edit mode. collectMarkdown rebuilds the whole
+// doc from data-md, swapping only the blocks the owner touched. A debounced autosave POSTs
+// it to /api/doc with defer_commit:true (writes the file, skips the commit); leaving edit
+// mode fires one final non-deferred save so the server auto-commits it. ----
+var editDirty=false,editSaveT=null,editSaving=false,editSavePending=false;
+function editDocBody(){return document.getElementById('docBody');}
+function editableBlocks(){var d=editDocBody();return d?d.querySelectorAll('[data-editable]'):[];}
+function editSetLabel(state){
+  var b=document.getElementById('editDoc');if(!b)return;
+  if(state==='saving'){b.textContent='Saving…';return;}
+  if(state==='error'){b.textContent='Save failed';return;}
+  b.textContent=body.classList.contains('editing-on')?'✓ Done':'✎ Edit';
+}
+// The block's editable plain text (textContent minus any comment-count chip), trimmed.
+function editBlockText(blk){var c=blk.cloneNode(true);[].forEach.call(c.querySelectorAll('.blk-cn'),function(x){x.remove();});return (c.textContent||'').trim();}
+function editBlockToMd(blk){
+  var orig=blk.getAttribute('data-md')||'';
+  if(blk.getAttribute('data-dirty')!=='1')return orig;
+  var txt=editBlockText(blk);var h=orig.match(/^#{1,6}/);
+  return h?h[0]+' '+txt:txt;
+}
+function editCollectMarkdown(){
+  var d=editDocBody();if(!d)return null;
+  var bs=d.querySelectorAll('[data-md]');if(!bs.length)return null;
+  var parts=[];
+  for(var i=0;i<bs.length;i++){
+    var b=bs[i];
+    if(b.getAttribute('data-newsec')==='1'&&b.getAttribute('data-dirty')!=='1')continue; // untouched placeholder — skip
+    parts.push(editBlockToMd(b));
+  }
+  return parts.join('\\n\\n');
+}
+function editSaveDoc(commit){
+  if(!isServe)return;
+  if(!ONLINE){editSetLabel('error');toast('Disconnected — reconnect seal serve first');return;}
+  if(editSaving){editSavePending=true;return;}
+  var md=editCollectMarkdown();if(md==null)return;
+  editSaving=true;editSetLabel('saving');
+  fetch('/api/doc',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({markdown:md,defer_commit:!commit})})
+    .then(function(r){return r.json();})
+    .then(function(j){
+      editSaving=false;
+      if(j&&j.ok){
+        var bs=editableBlocks();
+        for(var i=0;i<bs.length;i++){if(bs[i].getAttribute('data-dirty')==='1'){bs[i].setAttribute('data-md',editBlockToMd(bs[i]));bs[i].removeAttribute('data-dirty');}}
+        editDirty=false;editSetLabel('saved');
+        if(editSavePending){editSavePending=false;editScheduleSave();}
+        else if(commit){toast('Document saved');}
+      }else{editSavePending=false;editSetLabel('error');toast('Save failed: '+((j&&j.error)||'error'));}
+    })
+    .catch(function(e){editSaving=false;editSetLabel('error');toast('Save error: '+e.message);});
+}
+function editScheduleSave(){clearTimeout(editSaveT);editSaveT=setTimeout(function(){editSaveDoc(false);},1200);}
+// a hover "+" inserter sits in the gap after each block (edit mode) to add a section there
+function editEnsureInserters(){
+  var d=editDocBody();if(!d)return;
+  var bs=d.querySelectorAll(':scope > *');
+  for(var i=0;i<bs.length;i++){var b=bs[i];
+    if(b.classList&&b.classList.contains('blk-add'))continue;
+    var nx=b.nextSibling;if(nx&&nx.classList&&nx.classList.contains('blk-add'))continue;
+    var ins=document.createElement('div');ins.className='blk-add';ins.setAttribute('title','Add a section here');ins.setAttribute('aria-label','Add a section here');
+    b.parentNode.insertBefore(ins,b.nextSibling);
+  }
+}
+function editRemoveInserters(){var d=editDocBody();if(!d)return;[].forEach.call(d.querySelectorAll('.blk-add'),function(x){x.remove();});}
+function editNewBlock(tag,text,md){
+  var el=document.createElement(tag);el.textContent=text;
+  el.setAttribute('data-editable','1');el.setAttribute('data-md',md);el.setAttribute('data-newsec','1');
+  if(body.classList.contains('editing-on'))el.setAttribute('contenteditable','true');
+  return el;
+}
+function editInsertSectionAfter(ad){
+  var d=editDocBody();if(!d)return;
+  var h=editNewBlock('h2','New section','## New section'),p=editNewBlock('p','Write here…','Write here…');
+  d.insertBefore(p,ad.nextSibling);d.insertBefore(h,ad.nextSibling);
+  editEnsureInserters();editDirty=true;
+  try{h.focus();var r=document.createRange();r.selectNodeContents(h);r.collapse(false);var s=window.getSelection();s.removeAllRanges();s.addRange(r);}catch(_){}
+}
+// drop any new section the owner added but left as untouched placeholder text
+function editCleanupNewSections(){
+  var d=editDocBody();if(!d)return;
+  [].forEach.call(d.querySelectorAll('[data-newsec]'),function(b){
+    var t=(b.textContent||'').trim();
+    if(b.getAttribute('data-dirty')!=='1'&&(t===''||t==='New section'||t==='Write here…'))b.remove();
+    else b.removeAttribute('data-newsec');
+  });
+}
+function editSetBlocksEditable(on){
+  var bs=editableBlocks();
+  for(var i=0;i<bs.length;i++){if(on)bs[i].setAttribute('contenteditable','true');else bs[i].removeAttribute('contenteditable');}
+  if(on)editEnsureInserters();
+}
+// keep the substrip mode-menu label in sync when edit mode is toggled from the ✎ button
+function editSyncModeLabel(m){
+  var list=document.getElementById('mmList'),lbl=document.getElementById('mmLabel');
+  if(list)[].forEach.call(list.querySelectorAll('button'),function(b){b.classList.toggle('on',b.dataset.mode===m);});
+  if(lbl)lbl.textContent=m==='write'?'Writing':m==='markdown'?'Markdown':'Reviewing';
+}
+function sealEnterEdit(){
+  if(!isServe||body.classList.contains('editing-on'))return;
+  if(!ONLINE){toast('Disconnected — reconnect seal serve first');return;}
+  body.classList.remove('view-md');
+  body.classList.add('editing-on');
+  editSetBlocksEditable(true);
+  editSetLabel('saved');editSyncModeLabel('write');
+}
+function sealExitEdit(){
+  if(!body.classList.contains('editing-on'))return;
+  editCleanupNewSections();
+  body.classList.remove('editing-on');
+  editSetBlocksEditable(false);editRemoveInserters();
+  clearTimeout(editSaveT);
+  if(editDirty)editSaveDoc(true); // final non-deferred save → server auto-commits
+  editSetLabel('saved');editSyncModeLabel('review');
+}
+(function(){
+  var btn=document.getElementById('editDoc');if(!btn||!isServe)return;
+  btn.onclick=function(){if(body.classList.contains('editing-on'))sealExitEdit();else sealEnterEdit();};
+  var d=editDocBody();if(!d)return;
+  d.addEventListener('input',function(e){
+    if(!body.classList.contains('editing-on'))return;
+    var blk=e.target&&e.target.closest?e.target.closest('[data-editable]'):null;if(!blk)return;
+    blk.setAttribute('data-dirty','1');editDirty=true;editScheduleSave();
+  });
+  d.addEventListener('click',function(e){var ad=e.target&&e.target.closest?e.target.closest('.blk-add'):null;if(ad)editInsertSectionAfter(ad);});
+  // undo a just-added section left untouched: on blur out of ALL new blocks, remove
+  // the ones still holding the default placeholder text; keep any the owner wrote in.
+  d.addEventListener('focusout',function(){setTimeout(function(){
+    var af=document.activeElement;
+    if(af&&af.closest&&af.closest('[data-newsec]'))return;
+    editCleanupNewSections();
+  },0);});
+})();
+// flush a pending edit on tab-hide so the last keystrokes aren't lost
+document.addEventListener('visibilitychange',function(){if(document.hidden&&editDirty&&!editSaving){clearTimeout(editSaveT);editSaveDoc(false);}});
+// Shared chrome closer so the three header/substrip menus are mutually exclusive —
+// opening one closes the rest (buttons stopPropagation, so this must be explicit).
+function sealCloseChrome(keep){
+  if(keep!=='mode'){var l=document.getElementById('mmList');if(l)l.hidden=true;var b=document.getElementById('mmBtn');if(b)b.setAttribute('aria-expanded','false');}
+  if(keep!=='more'){var ml=document.getElementById('moreList');if(ml)ml.hidden=true;var mb=document.getElementById('moreBtn');if(mb)mb.setAttribute('aria-expanded','false');}
+  if(keep!=='pal'){var p=document.getElementById('cmdk');if(p)p.hidden=true;}
+}
+document.addEventListener('keydown',function(e){if(e.key==='Escape')sealCloseChrome('');});
+// ---- substrip mode menu: Reviewing / Writing / Markdown (hosted-style) ----
+(function(){
+  const mm=document.getElementById('modeMenu'); if(!mm||!isServe)return;
+  const btnEl=document.getElementById('mmBtn'),list=document.getElementById('mmList'),
+        lbl=document.getElementById('mmLabel'),mdSrc=document.getElementById('mdSrc'),
+        mdCopy=document.getElementById('mdCopy');
+  function openMenu(o){if(o)sealCloseChrome('mode');list.hidden=!o;btnEl.setAttribute('aria-expanded',o?'true':'false');}
+  btnEl.onclick=e=>{e.stopPropagation();openMenu(list.hidden);};
+  document.addEventListener('click',()=>openMenu(false));
+  list.addEventListener('click',e=>e.stopPropagation());
+  function setActive(mode){[].forEach.call(list.querySelectorAll('button'),b=>b.classList.toggle('on',b.dataset.mode===mode));
+    lbl.textContent=mode==='write'?'Writing':mode==='markdown'?'Markdown':'Reviewing';}
+  async function toMarkdown(){
+    try{const j=await(await fetch('/api/rawdoc')).json(); if(!j||!j.ok){toast('Could not load the source');return;} mdSrc.textContent=j.markdown;}
+    catch(e){toast('Load error: '+e.message);return;}
+    sealExitEdit();
+    body.classList.add('view-md');setActive('markdown');
+  }
+  [].forEach.call(list.querySelectorAll('button'),b=>{b.onclick=()=>{openMenu(false);const m=b.dataset.mode;
+    if(m==='markdown'){toMarkdown();return;}
+    body.classList.remove('view-md');
+    if(m==='write'){setActive('write');sealEnterEdit();return;}
+    sealExitEdit();setActive('review');
+  };});
+  if(mdCopy)mdCopy.onclick=()=>{if(navigator.clipboard)navigator.clipboard.writeText(mdSrc.textContent).then(()=>toast('Markdown copied'));};
+})();
+
+// ---- ··· More menu + ⌘K command palette ----
+(function(){
+  if(!isServe)return;
+  function copy(t,msg){if(navigator.clipboard)navigator.clipboard.writeText(t).then(()=>toast(msg));else toast(t);}
+  async function copyMd(){try{const j=await(await fetch('/api/rawdoc')).json();if(j&&j.ok)copy(j.markdown,'Markdown copied');}catch(e){toast('Error: '+e.message);}}
+  async function commitPush(){if(!ONLINE){toast('Disconnected — reconnect seal serve first');return;}toast('Committing…');
+    try{const j=await(await fetch('/api/commit',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).json();
+      toast(j&&j.ok?(j.pushed?'Committed & pushed':'Committed'):'Commit failed: '+((j&&j.error)||'error'));}catch(e){toast('Error: '+e.message);}}
+  const mode=(m)=>()=>{const b=document.querySelector('#mmList button[data-mode="'+m+'"]');if(b){document.getElementById('mmList').hidden=false;b.click();}};
+  // command registry for the palette
+  const cmds=[
+    {cat:'Mode',label:'Reviewing mode',run:mode('review')},
+    {cat:'Mode',label:'Writing mode — edit the document',run:mode('write')},
+    {cat:'Mode',label:'Markdown source',run:mode('markdown')},
+  ];
+  (SEAL.taxonomy||[]).forEach(t=>cmds.push({cat:'Summary',label:'Summary for '+t.label,run:()=>{if(typeof gotoRole==='function')gotoRole(t.label);}}));
+  cmds.push({cat:'Action',label:'Share this review',run:()=>document.getElementById('shareBtn').click()});
+  cmds.push({cat:'Action',label:'Toggle theme',run:()=>document.getElementById('themeBtn').click()});
+  if(SEAL.canCommit)cmds.push({cat:'Action',label:'Commit & push',run:commitPush});
+  cmds.push({cat:'Action',label:'Copy document path',run:()=>copy(SEAL.docPath||'','Path copied')});
+  cmds.push({cat:'Action',label:'Copy Markdown source',run:copyMd});
+  cmds.push({cat:'View',label:'Reload',run:()=>location.reload()});
+  // palette
+  const pal=document.getElementById('cmdk'),inp=document.getElementById('cmdkInput'),listEl=document.getElementById('cmdkList');
+  let sel=0,shown=[];
+  function render(){const term=inp.value.trim().toLowerCase();shown=cmds.filter(c=>c.label.toLowerCase().indexOf(term)>=0);sel=0;
+    listEl.innerHTML=shown.length?shown.map((c,i)=>'<div class="cmdk-item'+(i===0?' sel':'')+'" data-i="'+i+'" role="option">'+escapeText(c.label)+'<span class="ci-cat">'+escapeText(c.cat)+'</span></div>').join(''):'<div class="cmdk-empty">No matching command</div>';}
+  function openPal(){sealCloseChrome('pal');pal.hidden=false;inp.value='';render();inp.focus();}
+  function closePal(){pal.hidden=true;}
+  function exec(i){const c=shown[i];closePal();if(c)setTimeout(c.run,0);}
+  if(inp){
+    inp.addEventListener('input',render);
+    inp.addEventListener('keydown',e=>{
+      if(e.key==='ArrowDown'){e.preventDefault();sel=Math.min(sel+1,shown.length-1);}
+      else if(e.key==='ArrowUp'){e.preventDefault();sel=Math.max(sel-1,0);}
+      else if(e.key==='Enter'){e.preventDefault();exec(sel);return;}
+      else if(e.key==='Escape'){closePal();return;}
+      else return;
+      [].forEach.call(listEl.children,(el,i)=>el.classList.toggle('sel',i===sel));
+      const s=listEl.children[sel];if(s&&s.scrollIntoView)s.scrollIntoView({block:'nearest'});
+    });
+    listEl.addEventListener('click',e=>{const it=e.target.closest('.cmdk-item');if(it)exec(+it.dataset.i);});
+    pal.addEventListener('click',e=>{if(e.target===pal)closePal();});
+    document.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&(e.key==='k'||e.key==='K')){e.preventDefault();pal.hidden?openPal():closePal();}});
+  }
+  // ··· More menu
+  const moreBtn=document.getElementById('moreBtn'),moreList=document.getElementById('moreList');
+  if(moreBtn&&moreList){
+    moreBtn.onclick=e=>{e.stopPropagation();const o=moreList.hidden;if(o)sealCloseChrome('more');moreList.hidden=!o;moreBtn.setAttribute('aria-expanded',o?'true':'false');};
+    document.addEventListener('click',()=>{moreList.hidden=true;moreBtn.setAttribute('aria-expanded','false');});
+    moreList.addEventListener('click',e=>{e.stopPropagation();const b=e.target.closest('button[data-act]');if(!b)return;moreList.hidden=true;
+      const a=b.dataset.act;
+      if(a==='cmdk')openPal();
+      else if(a==='copypath')copy(SEAL.docPath||'','Path copied');
+      else if(a==='copymd')copyMd();
+      else if(a==='commit')commitPush();
+      else if(a==='reload')location.reload();
+    });
+  }
+})();
 async function ownerPost(url,payload,msg){
   if(!ONLINE){toast('Disconnected — reconnect seal serve first');return;}
   try{const j=await(await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)})).json();
@@ -2072,6 +2483,7 @@ async function sendReply(btn){
 document.addEventListener('click',e=>{
   const ac=e.target.closest('[data-accept]');if(ac){e.preventDefault();e.stopPropagation();ownerPost('/api/accept',{id:ac.dataset.accept},'Suggestion applied to doc.md');return;}
   const ds=e.target.closest('[data-dismiss]');if(ds){e.preventDefault();e.stopPropagation();ownerPost('/api/dismiss',{id:ds.dataset.dismiss},'Comment dismissed');return;}
+  const ro=e.target.closest('[data-reopen]');if(ro){e.preventDefault();e.stopPropagation();ownerPost('/api/reopen',{id:ro.dataset.reopen},'Comment reopened');return;}
   const rp=e.target.closest('[data-reply]');if(rp){e.preventDefault();e.stopPropagation();openReplyBox(rp);return;}
   const rs=e.target.closest('[data-rsend]');if(rs){e.preventDefault();e.stopPropagation();sendReply(rs);return;}
   const rc=e.target.closest('[data-rcancel]');if(rc){e.preventDefault();e.stopPropagation();const b=rc.closest('.replybox');if(b)b.hidden=true;return;}
@@ -2115,7 +2527,7 @@ if(shareNudge){
 }
 // "Add a repo to share" — repo has no remote, so committing wouldn't share anything
 const needRemote=document.getElementById('needRemote');
-if(needRemote)needRemote.onclick=()=>toast('No git remote — commits would stay on this machine. Ask your agent to connect a repo (git remote add origin <url>), or open the review from a cloned repo to share.');
+if(needRemote)needRemote.onclick=()=>toast('No git remote yet — run “git remote add origin <url>” in the document’s folder, or open the review from a cloned repo, to share via GitHub.');
 // before closing: only nag if there's a REMOTE to push to (otherwise the review
 // is already saved on disk — committing wouldn't share anything). Always beacon
 // the AI console so it knows the browser closed.

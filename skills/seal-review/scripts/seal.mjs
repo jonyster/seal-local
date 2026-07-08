@@ -2487,6 +2487,32 @@ function scanGalleryEntries(root) {
 // links to /open/<idx>, which lazily spawns (or reuses) a `seal serve` child for
 // that doc and 302s to its live URL — so a click lands on the LIVE review, not a
 // frozen export. Children die with the hub.
+// Normalize a GitHub link to a raw-content URL + a filename. Accepts a blob URL
+// (github.com/OWNER/REPO/blob/REF/PATH), an already-raw URL (raw.githubusercontent
+// .com/…), or a gist raw URL. Returns null for anything else — the ONLY hosts we
+// fetch, so a loopback page can't turn /api/new into an SSRF to an internal service.
+function githubRawUrl(input) {
+  let u;
+  try { u = new URL(input.trim()); } catch { return null; }
+  if (u.protocol !== 'https:') return null;
+  const host = u.hostname.toLowerCase();
+  const name = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || '');
+  if (host === 'raw.githubusercontent.com' || host === 'gist.githubusercontent.com') {
+    return { raw: u.origin + u.pathname, name };
+  }
+  if (host === 'github.com' || host === 'www.github.com') {
+    // /OWNER/REPO/blob/REF/PATH…  →  raw.githubusercontent.com/OWNER/REPO/REF/PATH…
+    const parts = u.pathname.split('/').filter(Boolean);
+    const bi = parts.indexOf('blob');
+    if (bi >= 2 && parts.length > bi + 1) {
+      const [owner, repo] = parts;
+      const rest = parts.slice(bi + 1).join('/');
+      return { raw: `https://raw.githubusercontent.com/${owner}/${repo}/${rest}`, name };
+    }
+  }
+  return null;
+}
+
 function cmdGalleryServe(root) {
   let port = parseInt(arg('port') || '4400', 10);
   const kids = new Map();   // sidecar path → { child, url, starting }
@@ -2561,6 +2587,27 @@ function cmdGalleryServe(root) {
       if (req.method === 'POST' && url.pathname === '/api/new') {
         const send = (code, o) => res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(o));
         const b = await readBody(req);
+        // From a GitHub URL: fetch the raw Markdown, save it under root, then init.
+        // Restricted to GitHub hosts (no arbitrary-URL SSRF from a loopback page).
+        if (b.url) {
+          try {
+            const gh = githubRawUrl(String(b.url));
+            if (!gh) return send(400, { ok: false, error: 'paste a GitHub link to a .md file (github.com/…/blob/… or a raw URL)' });
+            const r = await fetch(gh.raw, { redirect: 'follow', signal: AbortSignal.timeout(20000) });
+            if (!r.ok) return send(502, { ok: false, error: `GitHub returned ${r.status} — is the file public?` });
+            const text = await r.text();
+            if (text.length > 5 * 1024 * 1024) return send(413, { ok: false, error: 'file is too large' });
+            // land it under root with a safe basename (no path separators / traversal)
+            const name = gh.name.replace(/[^\w.\- ]+/g, '_').replace(/^\.+/, '') || 'document.md';
+            let dest = join(resolve(root), /\.(md|markdown)$/i.test(name) ? name : name + '.md');
+            for (let i = 1; existsSync(dest); i++) dest = join(resolve(root), name.replace(/(\.[^.]+)?$/, `-${i}$1`));
+            writeFileSync(dest, text, 'utf8');
+            const sp = sidecarPath(dest);
+            if (!existsSync(sp)) initSidecar(dest, {});
+            emitEvent({ type: 'review_created', doc: dest, source: gh.raw });
+            return send(200, { ok: true, sidecar: sp, doc: dest });
+          } catch (e) { return send(500, { ok: false, error: String(e.message || e).slice(0, 200) }); }
+        }
         const p = resolve(String(b.path || ''));
         if (!/\.(md|markdown)$/i.test(p)) return send(400, { ok: false, error: 'pick a Markdown (.md) file' });
         if (!(resolve(p) + '/').startsWith(resolve(root).replace(/\/?$/, '/'))) return send(400, { ok: false, error: 'file must be inside this workspace folder' });
