@@ -507,6 +507,11 @@ function buildPage(doc, r, { mode = 'static', token = '' } = {}) {
     people, canCommit: git.inRepo, gitRemote: git.remote, autoCommit: AUTO_COMMIT, dirty: gitDirty(doc, git), unshared: unsharedComments(doc, git), changes: docChanges(doc),
     canPR: git.inRepo && !!git.remote && ghReady(),
     mdRaw: md, contentHash: ch, wordCount, comments, mode, token, generic: genericSummary,
+    // SEAL_LOCAL_APP=1 (set by the Mac app): hide the sealmd.net sign-in/publish
+    // paths — the desktop app is standalone, no account needed.
+    localApp: process.env.SEAL_LOCAL_APP === '1',
+    // set by the gallery hub on its serve children → shows a "← Documents" back link
+    hubUrl: process.env.SEAL_HUB_URL || null,
     renderedAt: 'rendered ' + nowISO(),
   });
 }
@@ -1100,31 +1105,133 @@ function generateRoleSummary(doc, role) {
     ...who,
     'Return ONLY one JSON object — no markdown fences, no prose before or after — with exactly these fields:',
     '{"lead":"...","key_decisions":[{"label":"...","value":"...","src":"blk-N"}],"relevant_sections":[{"section":"...","detail":"...","src":"blk-N"}],"needs_attention":["..."]}',
-    'Rules: lead opens with the decision THIS reader must make; key_decisions >= 3 (label = the decision, value = the substance, not a heading restatement); relevant_sections 3-6, each naming a real section and one line on what it means for this reader; needs_attention >= 2 concrete open questions for this reader.',
+    'This summary is worthless if it would read the same for a different role. Filter EVERYTHING through what THIS reader owns, decides, and would block the document for. Use the document\'s real numbers, thresholds, and names — never generic phrasing.',
+    'Rules:',
+    '- lead: one or two sentences naming the specific decision THIS reader must make and the few things in the doc that force it. State their stakes. It must NOT merely restate what the document proposes. BAD: "Approve the redesign to hit the 60% target." GOOD (CISO): "Decide whether to sign off on the reduced data-collection scope and the EU-residency claim before launch."',
+    '- key_decisions: at least 4. label = the decision or tradeoff this reader faces; value = the concrete substance PLUS why it matters to THIS role (the risk, cost, or consequence they own). The value must add information the label does not — never restate the label. If a value could be dropped without losing anything, it is wrong.',
+    '- relevant_sections: 3 to 6, each a real section title with one line on the consequence for THIS reader specifically — not a neutral description of the section.',
+    '- needs_attention: at least 4 sharp, concrete open questions THIS reader would raise — the gaps, unverified claims, and risks they are accountable for. Not generic ("what is the ROI?").',
     'src must be one of the block ids below — never invent one; omit src when no section fits.',
     'BLOCKS: ' + JSON.stringify(heads),
     'DOCUMENT:', md,
   ].join('\n');
+  const shape = (raw, from) => {
+    const s = String(raw); const a = s.indexOf('{'); const z = s.lastIndexOf('}');
+    if (a < 0 || z <= a) throw new Error(`${from} returned no JSON`);
+    let j; try { j = JSON.parse(s.slice(a, z + 1)); } catch (e) { throw new Error(`${from} returned invalid JSON: ${e.message}`); }
+    const bad = ['lead', 'key_decisions', 'relevant_sections', 'needs_attention']
+      .filter((k) => !j[k] || (Array.isArray(j[k]) && !j[k].length));
+    if (bad.length) throw new Error(`summary missing ${bad.join(', ')}`);
+    return { role, lead: j.lead, key_decisions: j.key_decisions,
+      relevant_sections: j.relevant_sections, needs_attention: j.needs_attention,
+      source_hash: liveHash(doc) };
+  };
+  // Preferred: a hosted AI key so the review page generates summaries with no CLI
+  // and no sign-in. Two shapes, both zero-dependency raw fetch (the plugin ships no
+  // runtime deps). Caveat vs the CLI path: no CLAUDE.md/memory context, prompt only.
+  //   SEAL_AI_KEY  → OpenAI-compatible chat completions (OpenRouter by default)
+  //   ANTHROPIC_API_KEY → Anthropic Messages API
+  // Cheap/free models (OpenRouter free tier) flake often: empty content, prose
+  // around the JSON, or a response truncated mid-object. Retry a few times before
+  // giving up — each attempt re-asks and shape() re-validates, so a good response
+  // on any attempt wins. Claude's own API is reliable enough not to need this.
+  const retrying = async (fn, tries) => {
+    let last;
+    for (let i = 0; i < tries; i++) {
+      try { return await fn(); } catch (e) { last = e; }
+      if (i < tries - 1) await new Promise((r) => setTimeout(r, 500 * (i + 1)));  // brief backoff
+    }
+    throw last;
+  };
+  // Per-attempt timeout is short (90s, override via SEAL_AI_TIMEOUT) BECAUSE we retry:
+  // 4 tries + backoff stays under ~6 min instead of 4×4min=16min if a flaky free
+  // model stalls every attempt. The spinner should give up in minutes, not forever.
+  if (process.env.SEAL_AI_KEY) return retrying(() => openaiRoleSummary(prompt).then((text) => shape(text, 'AI')), 4);
+  if (process.env.ANTHROPIC_API_KEY) return apiRoleSummary(prompt).then((text) => shape(text, 'Claude API'));
   return new Promise((resolve, reject) => {
     // cwd = doc's directory so the claude CLI loads THAT project's CLAUDE.md and
     // memory — this is where the person knowledge comes from.
     execFile('claude', ['-p', prompt], { cwd: dirname(doc), timeout: 240000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout) => {
       if (err) {
         return reject(new Error(err.code === 'ENOENT'
-          ? 'claude CLI not found on PATH — paste the /sealmd:seal-role command into your AI session instead'
-          : `claude CLI failed: ${String(err.message || err).slice(0, 200)}`));
+          ? 'no AI configured for summaries — set SEAL_AI_KEY (any OpenAI-compatible key) or ANTHROPIC_API_KEY'
+          : `summary generation failed: ${String(err.message || err).slice(0, 200)}`));
       }
-      const s = String(stdout); const a = s.indexOf('{'); const z = s.lastIndexOf('}');
-      if (a < 0 || z <= a) return reject(new Error('claude returned no JSON'));
-      let j; try { j = JSON.parse(s.slice(a, z + 1)); } catch (e) { return reject(new Error(`claude returned invalid JSON: ${e.message}`)); }
-      const bad = ['lead', 'key_decisions', 'relevant_sections', 'needs_attention']
-        .filter((k) => !j[k] || (Array.isArray(j[k]) && !j[k].length));
-      if (bad.length) return reject(new Error(`summary missing ${bad.join(', ')}`));
-      resolve({ role, lead: j.lead, key_decisions: j.key_decisions,
-        relevant_sections: j.relevant_sections, needs_attention: j.needs_attention,
-        source_hash: liveHash(doc) });
+      try { resolve(shape(stdout, 'claude')); } catch (e) { reject(e); }
     });
   });
+}
+
+// Direct Messages API call for role summaries. Adaptive thinking + a JSON output
+// schema so the response is guaranteed parseable. Model overridable via SEAL_AI_MODEL.
+const SUMMARY_SCHEMA = (() => {
+  const srcItem = (extra) => ({ type: 'object', additionalProperties: false,
+    required: Object.keys(extra), properties: { ...extra, src: { type: 'string' } } });
+  return {
+    type: 'object', additionalProperties: false,
+    required: ['lead', 'key_decisions', 'relevant_sections', 'needs_attention'],
+    properties: {
+      lead: { type: 'string' },
+      key_decisions: { type: 'array', items: srcItem({ label: { type: 'string' }, value: { type: 'string' } }) },
+      relevant_sections: { type: 'array', items: srcItem({ section: { type: 'string' }, detail: { type: 'string' } }) },
+      needs_attention: { type: 'array', items: { type: 'string' } },
+    },
+  };
+})();
+// OpenAI-compatible chat completions (OpenRouter, or any base via SEAL_AI_BASE_URL).
+// No JSON-schema enforcement here — the prompt already demands one JSON object and
+// shape() extracts it, so this stays provider-agnostic.
+async function openaiRoleSummary(prompt) {
+  const base = (process.env.SEAL_AI_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/$/, '');
+  const res = await fetch(base + '/chat/completions', {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer ' + process.env.SEAL_AI_KEY,
+      'content-type': 'application/json',
+      'x-title': 'SealMD',
+    },
+    body: JSON.stringify({
+      model: process.env.SEAL_AI_MODEL || 'openai/gpt-4o',
+      // 3000 truncated the larger role summaries mid-JSON on cheap models; 4000
+      // covers the biggest we saw with headroom. Override via SEAL_AI_MAX_TOKENS.
+      max_tokens: parseInt(process.env.SEAL_AI_MAX_TOKENS || '4000', 10),
+      // ask for a JSON object; most OpenRouter models honor it and it sharply cuts
+      // the "prose around the JSON" failures. Ignored models still work (shape()
+      // extracts the object either way), so it's a safe provider-agnostic hint.
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'user', content: prompt }],
+    }),
+    signal: AbortSignal.timeout(parseInt(process.env.SEAL_AI_TIMEOUT || '90000', 10)),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`AI ${res.status}: ${String(j?.error?.message || 'request failed').slice(0, 200)}`);
+  const text = j?.choices?.[0]?.message?.content || '';
+  if (!text) throw new Error('AI returned no text');
+  return text;
+}
+async function apiRoleSummary(prompt) {
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'x-api-key': process.env.ANTHROPIC_API_KEY,
+      'anthropic-version': '2023-06-01',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: process.env.SEAL_AI_MODEL || 'claude-opus-4-8',
+      max_tokens: 16000,
+      thinking: { type: 'adaptive' },
+      output_config: { format: { type: 'json_schema', schema: SUMMARY_SCHEMA } },
+      messages: [{ role: 'user', content: prompt }],
+    }),
+    signal: AbortSignal.timeout(240000),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`Claude API ${res.status}: ${String(j?.error?.message || 'request failed').slice(0, 200)}`);
+  if (j.stop_reason === 'refusal') throw new Error('Claude API declined this request');
+  const text = (j.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+  if (!text) throw new Error('Claude API returned no text');
+  return text;
 }
 
 // One-shot: add src="blk-N" to existing summary points that lack it, matching
@@ -1701,7 +1808,9 @@ function cmdServe() {
       // Only another loopback-served page can produce it (a hostile INTERNET page is
       // always cross-site), and mutations still require the session token.
       if (!originOk(req) || (sfs && sfs !== 'same-origin' && sfs !== 'same-site' && sfs !== 'none')) return J(res, 403, { ok: false, error: 'cross-site request blocked' });
-      if (req.method !== 'GET' && req.headers['x-seal-token'] !== SESSION_TOKEN) return J(res, 403, { ok: false, error: 'missing or invalid session token' });
+      // /api/closing is exempt from the token gate: it's fired via sendBeacon (which
+      // cannot set headers), mutates nothing, and only emits a "browser closed" hint.
+      if (req.method !== 'GET' && url.pathname !== '/api/closing' && req.headers['x-seal-token'] !== SESSION_TOKEN) return J(res, 403, { ok: false, error: 'missing or invalid session token' });
       if (req.method === 'GET' && url.pathname === '/') {
         const { r } = loadSidecar(doc);
         const html = buildPage(doc, r, { mode: 'serve', token: SESSION_TOKEN });
@@ -1717,6 +1826,10 @@ function cmdServe() {
       // presence probe (does NOT count as a view — only the page's /api/state does)
       if (req.method === 'GET' && url.pathname === '/api/presence') {
         return J(res, 200, { ok: true, open: pageOpen(), since_ms: lastClientPollMs ? Date.now() - lastClientPollMs : null });
+      }
+      // raw markdown for the in-page doc editor (loopback + same-site gated like every route)
+      if (req.method === 'GET' && url.pathname === '/api/rawdoc') {
+        return J(res, 200, { ok: true, markdown: readDoc(doc), hash: liveHash(doc) });
       }
       if (req.method === 'GET' && url.pathname === '/api/state') {
         lastClientPollMs = Date.now();   // the page is polling → it's open
@@ -1965,7 +2078,7 @@ function cmdServe() {
         try {
           if (ffMergeFromUpstream(doc)) {
             const h = liveHash(doc);
-            emitEvent({ type: 'doc_synced', doc, content_hash: h, hint: 'doc updated from GitHub — the role summary/brief is now stale; regenerate with `seal summary` (or /seal-role)' });
+            emitEvent({ type: 'doc_synced', doc, content_hash: h, hint: 'doc updated from GitHub — the role summary/brief is now stale; regenerate it from the role menu' });
           }
         } catch { /* skip */ }
         // 2) pull the PR COMMENTS into the sidecar
@@ -2107,7 +2220,7 @@ function galleryBadge(e) {
   if (e.status === 'draft' && !e.total) return '<span class="badge draft">Draft</span>';
   return '<span class="badge review">In review</span>';
 }
-function buildGalleryPage(entries, root, outFile, { bundle = false, serve = false, liveLinks = false, hubPort = 4400 } = {}) {
+function buildGalleryPage(entries, root, outFile, { bundle = false, serve = false, liveLinks = false, hubPort = 4400, app = false } = {}) {
   // realpath both sides: /tmp vs /private/tmp style symlinks otherwise yield
   // relative links that resolve to nowhere.
   const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
@@ -2139,30 +2252,45 @@ function buildGalleryPage(entries, root, outFile, { bundle = false, serve = fals
       ${snap}
     </div>`;
     const dataTitle = escapeHtml(e.title.toLowerCase());
+    // state key drives the gallery filter strip (mirrors galleryBadge)
+    const cardState = e.status === 'approved' ? 'approved' : (e.status === 'draft' && !e.total ? 'draft' : 'review');
+    const D = `data-title="${dataTitle}" data-state="${cardState}" data-open="${e.open > 0 ? 1 : 0}"`;
     // serve mode: EVERY card opens live (the hub starts a `seal serve` on demand
     // and redirects) — a missing review.html is irrelevant, serve renders live.
-    if (serve) return `<a class="doc" href="/open/${idx}" data-title="${dataTitle}">${body}</a>`;
-    if (!e.html) return `<div class="doc dead" data-title="${dataTitle}">${body}</div>`;
-    if (live) return `<a class="doc" href="http://127.0.0.1:${hubPort}/open/${idx}" target="_blank" rel="noopener" data-title="${dataTitle}">${body}</a>`;
+    if (serve) return `<a class="doc" href="/open/${idx}" ${D}>${body}</a>`;
+    if (!e.html) return `<div class="doc dead" ${D}>${body}</div>`;
+    if (live) return `<a class="doc" href="http://127.0.0.1:${hubPort}/open/${idx}" target="_blank" rel="noopener" ${D}>${body}</a>`;
     // bundle mode: the review pages ride inside this file, so a card opens an
     // overlay iframe instead of navigating to a sibling file that won't exist
     // wherever the bundle lands (claude.ai artifact, email attachment, …).
     return bundle
-      ? `<a class="doc" href="#" data-doc="${e.embedIndex}" data-doc-title="${escapeHtml(e.title)}" data-title="${dataTitle}">${body}</a>`
-      : `<a class="doc" href="${escapeHtml(rel(e.html))}" data-title="${dataTitle}">${body}</a>`;
+      ? `<a class="doc" href="#" data-doc="${e.embedIndex}" data-doc-title="${escapeHtml(e.title)}" ${D}>${body}</a>`
+      : `<a class="doc" href="${escapeHtml(rel(e.html))}" ${D}>${body}</a>`;
   }).join('\n');
+  // filter strip counts (only render a tab when it has ≥1 doc; hosted-style .seg)
+  const nAll = entries.length;
+  const nReview = entries.filter((e) => !(e.status === 'approved') && !(e.status === 'draft' && !e.total)).length;
+  const nOpen = entries.filter((e) => e.open > 0).length;
+  const nDraft = entries.filter((e) => e.status === 'draft' && !e.total).length;
+  const nApproved = entries.filter((e) => e.status === 'approved').length;
+  const segBtn = (f, label, n, on) => n ? `<button data-f="${f}"${on ? ' class="on"' : ''} role="tab" aria-selected="${on ? 'true' : 'false'}">${label}${n < nAll ? `<span class="cnt">${n}</span>` : ''}</button>` : '';
+  const filterStrip = (nReview && nDraft) || nOpen || nApproved
+    ? `<div class="seg" id="galfilter" role="tablist" aria-label="Filter documents">${segBtn('all', 'All', nAll, true)}${segBtn('review', 'In review', nReview, false)}${segBtn('open', 'Open comments', nOpen, false)}${segBtn('draft', 'Draft', nDraft, false)}${segBtn('approved', 'Approved', nApproved, false)}</div>`
+    : '';
   const embeds = bundle
     ? entries.filter((e) => e.embed != null).map((e, i) =>
         `<script type="application/json" class="embedded-doc" id="doc-${i}">${JSON.stringify(e.embed).replace(/</g, '\\u003c')}</script>`).join('\n')
     : '';
-  const empty = `<div class="empty">No reviews found under <code>${escapeHtml(root)}</code>.<div class="empty-cta"><span>Start one with <code>seal &lt;doc.md&gt;</code> (or /sealmd in Claude Code) and it shows up here.</span></div></div>`;
+  const empty = `<div class="empty">No reviews found under <code>${escapeHtml(root)}</code>.<div class="empty-cta"><span>${app
+    ? 'Click <b>New document</b> above to pick a Markdown file and start a review.'
+    : 'Start one with <code>seal &lt;doc.md&gt;</code> and it shows up here.'}</span></div></div>`;
   const dirName = basename(root) || root;
   return `<!DOCTYPE html><html lang="en" data-theme="dark"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#5266eb">
 <link rel="icon" type="image/svg+xml" href="${FAVICON_HREF}">
 <title>Seal — Documents</title>
-<script>(function(){var t='dark';try{t=localStorage.getItem('seal-theme')||t;}catch(e){}
+<script>(function(){var t='dark';try{var m=document.cookie.match(/(?:^|; )seal-theme=(dark|light)/);t=(m&&m[1])||localStorage.getItem('seal-theme')||t;}catch(e){}
 // set via JS, not only the <html> attribute: hosts that re-wrap this page in
 // their own skeleton (claude.ai artifacts) drop attributes on the outer <html>
 document.documentElement.setAttribute('data-theme',t);})();</script>
@@ -2202,6 +2330,12 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
   .np-k{font-size:11.5px;font-weight:600;color:var(--muted);min-width:82px}
   .np-hint{font-size:11.5px;color:var(--muted);margin-top:10px}
   .toolrow{display:flex;align-items:center;gap:10px;margin:20px 0 8px}
+  /* filter tabs — hosted gallery .seg parity */
+  .seg{display:inline-flex;background:var(--fill,var(--panel));border:1px solid var(--line);border-radius:var(--r-md);padding:3px}
+  .seg button{border:0;background:transparent;padding:6px 13px;border-radius:var(--r-sm);font-size:13px;color:var(--muted);cursor:pointer;font-weight:500;font-family:inherit;display:inline-flex;align-items:center;gap:6px}
+  .seg button.on{background:var(--thumb,var(--paper));color:var(--ink);box-shadow:var(--shadow-soft,0 0 2px rgba(175,178,206,.5))}
+  .seg button:hover:not(.on){color:var(--ink-soft)}
+  .seg button .cnt{font-size:11px;background:var(--seal-soft);color:var(--seal-ink);border-radius:var(--r-pill);padding:0 6px;font-weight:600}
   .search{flex:1;max-width:280px;margin-left:auto;display:flex;align-items:center;gap:7px;background:var(--input-fill);border:1px solid var(--line-strong);border-radius:var(--r-md);padding:7px 11px}
   .search:focus-within{border-color:var(--seal)}
   .search input{border:0;outline:0;background:transparent;color:var(--ink);font-size:13px;width:100%;font-family:inherit}
@@ -2256,7 +2390,7 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
     <span class="wschip" title="${escapeHtml(root)}"><span class="t">${escapeHtml(dirName)}</span></span>
     <div class="spacer"></div>
     <button class="iconbtn" type="button" title="Toggle theme"
-      onclick="(function(){var r=document.documentElement;var t=r.getAttribute('data-theme')==='dark'?'light':'dark';r.setAttribute('data-theme',t);try{localStorage.setItem('seal-theme',t);}catch(e){}})()"><span class="thi thi-moon">${GAL_ICN.moon}</span><span class="thi thi-sun">${GAL_ICN.sun}</span></button>
+      onclick="(function(){var r=document.documentElement;var t=r.getAttribute('data-theme')==='dark'?'light':'dark';r.setAttribute('data-theme',t);try{document.cookie='seal-theme='+t+';path=/;max-age=31536000';localStorage.setItem('seal-theme',t);}catch(e){}})()"><span class="thi thi-moon">${GAL_ICN.moon}</span><span class="thi thi-sun">${GAL_ICN.sun}</span></button>
   </div>
 </header>
 <main>
@@ -2266,16 +2400,15 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
       : `Local reviews under <code>${escapeHtml(root)}</code> — refresh with <code>seal gallery</code>.`}</div></div>
     <div class="spacer"></div>
     <div class="newwrap">
-      <button class="btn primary" type="button" id="newdoc" aria-haspopup="true" aria-expanded="false">${GAL_ICN.plus}New document</button>
-      <div class="newpop" id="newpop" hidden>
+      <button class="btn primary" type="button" id="newdoc" aria-haspopup="${app ? 'false' : 'true'}" aria-expanded="false">${GAL_ICN.plus}New document</button>
+      ${app ? '' : `<div class="newpop" id="newpop" hidden>
         <div class="np-title">Start a review on any Markdown file</div>
-        <div class="np-row"><span class="np-k">Claude Code</span><code>/sealmd new your-doc.md</code></div>
         <div class="np-row"><span class="np-k">CLI</span><code>seal your-doc.md</code></div>
         <div class="np-hint">Then rerun <code>seal gallery</code> and it appears here.</div>
-      </div>
+      </div>`}
     </div>
   </div>
-  ${entries.length ? `<div class="toolrow"><div class="search">${GAL_ICN.search}<input id="q" type="search" placeholder="Search documents…" autocomplete="off"></div></div>` : ''}
+  ${entries.length ? `<div class="toolrow">${filterStrip}<div class="search">${GAL_ICN.search}<input id="q" type="search" placeholder="Search documents…" autocomplete="off"></div></div>` : ''}
   <div class="section">
     <div class="shead"><h2>All documents in ${escapeHtml(dirName)}</h2><span class="n">${entries.length}</span><span class="hint">every *.seal.md review under this folder</span></div>
     ${entries.length ? `<div class="grid">\n${cards}\n</div>` : empty}
@@ -2304,18 +2437,37 @@ ${bundle ? `<div class="viewer" id="viewer" hidden>
       });
     }
     var nb = document.getElementById('newdoc'), np = document.getElementById('newpop');
-    if(nb && np){
+    // Desktop app: "New document" opens a native file picker (main thread inits the
+    // sidecar and reloads) — no CLI, no Claude. Everywhere else it shows how to add one.
+    var nativeNew = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.seal;
+    if(nb && nativeNew){
+      nb.addEventListener('click', function(e){ e.stopPropagation(); window.webkit.messageHandlers.seal.postMessage({action:'newReview'}); });
+    } else if(nb && np){
       nb.addEventListener('click', function(e){ e.stopPropagation(); var show = np.hidden; np.hidden = !show; nb.setAttribute('aria-expanded', String(show)); });
       document.addEventListener('click', function(e){ if(!np.hidden && !np.contains(e.target)){ np.hidden = true; nb.setAttribute('aria-expanded','false'); } });
       document.addEventListener('keydown', function(e){ if(e.key === 'Escape' && !np.hidden){ np.hidden = true; nb.setAttribute('aria-expanded','false'); nb.focus(); } });
     }
     var q = document.getElementById('q');
-    if(!q) return;
-    q.addEventListener('input', function(){
-      var term = q.value.trim().toLowerCase();
+    var seg = document.getElementById('galfilter');
+    var activeF = 'all';
+    function matchF(d){
+      if(activeF==='all') return true;
+      if(activeF==='open') return d.getAttribute('data-open')==='1';
+      return (d.getAttribute('data-state')||'')===activeF;
+    }
+    function apply(){
+      var term = q ? q.value.trim().toLowerCase() : '';
       [].forEach.call(document.querySelectorAll('.doc'), function(d){
-        d.classList.toggle('hidden', term && (d.getAttribute('data-title')||'').indexOf(term)<0);
+        var hit = (!term || (d.getAttribute('data-title')||'').indexOf(term)>=0) && matchF(d);
+        d.classList.toggle('hidden', !hit);
       });
+    }
+    if(q) q.addEventListener('input', apply);
+    if(seg) seg.addEventListener('click', function(e){
+      var b = e.target.closest('button[data-f]'); if(!b) return;
+      activeF = b.getAttribute('data-f');
+      [].forEach.call(seg.querySelectorAll('button'), function(x){ var on=x===b; x.classList.toggle('on',on); x.setAttribute('aria-selected', on?'true':'false'); });
+      apply();
     });
   })();
 </script>
@@ -2342,7 +2494,9 @@ function cmdGalleryServe(root) {
     const k = kids.get(e.sidecar);
     if (k && k.child.exitCode == null) return k.starting;
     const child = spawn(process.execPath, [ENGINE, 'serve', '--in', e.doc], {
-      stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CI: '1' },
+      // tell the review server where the gallery hub is, so it can show a
+      // "← Documents" back link (the desktop app opens cards in one window).
+      stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CI: '1', SEAL_HUB_URL: `http://127.0.0.1:${port}/` },
     });
     const rec = { child, url: null };
     rec.starting = new Promise((res, rej) => {
@@ -2366,15 +2520,66 @@ function cmdGalleryServe(root) {
     kids.set(e.sidecar, rec);
     return rec.starting;
   }
+  // Same boundary story as cmdServe: loopback bind is not auth. Reject foreign
+  // Host (DNS rebinding would let a web page read the doc index) and cross-site
+  // Origin/Sec-Fetch (a drive-by page hitting /open/N would spawn serve children).
+  const GAL_LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
   const server = createServer(async (req, res) => {
     try {
-      if (req.method !== 'GET') { res.writeHead(405).end(); return; }
+      if (!GAL_LOOPBACK.has((req.headers.host || '').replace(/:\d+$/, ''))) { res.writeHead(403).end('forbidden host'); return; }
+      const o = req.headers.origin;
+      if (o) { let ok = false; try { ok = GAL_LOOPBACK.has(new URL(o).hostname); } catch {} if (!ok) { res.writeHead(403).end('forbidden origin'); return; } }
+      if ((req.headers['sec-fetch-site'] || '') === 'cross-site') { res.writeHead(403).end('forbidden'); return; }
       const url = new URL(req.url, 'http://127.0.0.1');
+      // /api/new is the one POST the hub accepts (create a review); everything else
+      // is GET (gallery + /open redirects). Let that POST through before the guard.
+      if (req.method !== 'GET' && url.pathname !== '/api/new') { res.writeHead(405).end(); return; }
+      // identity marker so the desktop app can tell "the seal hub" from any
+      // random dev server squatting the port before adopting it
+      if (url.pathname === '/healthz') {
+        // Report whether a hosted-AI key is in effect (and which model) so the desktop
+        // app can show its one-time privacy disclosure even when the key comes from the
+        // login shell's profile — which the Finder-launched app's own env never sees.
+        const ai = !!(process.env.SEAL_AI_KEY || process.env.ANTHROPIC_API_KEY);
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          app: 'sealmd-hub', root, ai,
+          aiModel: ai ? (process.env.SEAL_AI_MODEL || (process.env.ANTHROPIC_API_KEY ? 'claude-opus-4-8' : 'openrouter/free')) : null,
+          aiBase: ai ? (process.env.SEAL_AI_KEY ? (process.env.SEAL_AI_BASE_URL || 'https://openrouter.ai/api/v1') : 'https://api.anthropic.com') : null,
+        }));
+        return;
+      }
       if (url.pathname === '/') {
         const entries = scanGalleryEntries(root);
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-          .end(buildGalleryPage(entries, root, join(root, 'gallery.review.html'), { serve: true }));
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'x-seal-hub': '1', 'cache-control': 'no-store' })
+          .end(buildGalleryPage(entries, root, join(root, 'gallery.review.html'), { serve: true, app: process.env.SEAL_LOCAL_APP === '1' }));
         return;
+      }
+      // Create a review from inside the app — no Claude, no CLI. The desktop app's
+      // native file picker POSTs the chosen .md path; we init its sidecar in-process.
+      // Loopback + Host/Origin gated above; path must be a real .md under root (no
+      // arbitrary-filesystem init from a drive-by loopback page).
+      if (req.method === 'POST' && url.pathname === '/api/new') {
+        const send = (code, o) => res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(o));
+        const b = await readBody(req);
+        const p = resolve(String(b.path || ''));
+        if (!/\.(md|markdown)$/i.test(p)) return send(400, { ok: false, error: 'pick a Markdown (.md) file' });
+        if (!(resolve(p) + '/').startsWith(resolve(root).replace(/\/?$/, '/'))) return send(400, { ok: false, error: 'file must be inside this workspace folder' });
+        let st; try { st = statSync(p); } catch { return send(404, { ok: false, error: 'file not found' }); }
+        if (!st.isFile()) return send(400, { ok: false, error: 'not a file' });
+        // resolve symlinks and re-check inside root — a link under root pointing at
+        // e.g. /etc/passwd passes the textual check but would read outside (mirrors
+        // serveDocAsset's realpathSync hardening).
+        let real; try { real = realpathSync(p); } catch { return send(404, { ok: false, error: 'file not found' }); }
+        // realpath the root too: otherwise a root under a symlinked component (macOS
+        // /tmp → /private/tmp, a symlinked Documents) would reject every valid file.
+        let realRoot; try { realRoot = realpathSync(resolve(root)); } catch { realRoot = resolve(root); }
+        if (!(real + '/').startsWith(realRoot.replace(/\/?$/, '/'))) return send(400, { ok: false, error: 'file must be inside this workspace folder' });
+        try {
+          const sp = sidecarPath(p);
+          if (!existsSync(sp)) initSidecar(p, {});
+          emitEvent({ type: 'review_created', doc: p });
+          return send(200, { ok: true, sidecar: sp });
+        } catch (e) { return send(500, { ok: false, error: String(e.message || e) }); }
       }
       const m = url.pathname.match(/^\/open\/(\d+)$/);
       if (m) {
@@ -2393,8 +2598,15 @@ function cmdGalleryServe(root) {
   });
   const shutdown = () => { for (const { child } of kids.values()) { try { child.kill(); } catch {} } process.exit(0); };
   for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, shutdown);
+  // Desktop app mode: the app is pinned to one port and kills us on quit — but
+  // not on crash/Force Quit. Self-terminate when reparented to launchd (ppid 1)
+  // so no orphan hub (running a stale bundled CLI) survives the app.
+  if (process.env.SEAL_LOCAL_APP === '1') setInterval(() => { if (process.ppid === 1) shutdown(); }, 5000).unref();
   server.on('error', (err) => {
     if (err && err.code === 'EADDRINUSE') {
+      // strict mode (desktop app): the caller is pinned to this port — moving
+      // would strand it, so fail loudly instead of auto-bumping.
+      if (flag('port-strict') || process.env.SEAL_LOCAL_APP === '1') die(`port ${port} is already in use`);
       const next = port + 1;
       console.error(`seal gallery — port ${port} busy, trying ${next}…`);
       port = next;

@@ -57,9 +57,9 @@ test('POST /api/role without a role is rejected', () => withServe(async ({ base 
   assert.match(j.error, /role required/);
 }));
 
-test('POST /api/role with claude CLI missing returns the paste-command fallback error', () => withServe(async ({ base }) => {
+test('POST /api/role with no AI configured returns the key-setup fallback error', () => withServe(async ({ base }) => {
   const token = await sealToken(base);
   const j = await post(base, token, '/api/role', { role: 'CFO' });
   assert.equal(j.ok, false);
-  assert.match(j.error, /claude CLI not found/);
+  assert.match(j.error, /SEAL_AI_KEY|ANTHROPIC_API_KEY/);
 }));
