@@ -5,6 +5,10 @@ description: Review a Markdown document fully locally — a Google-Docs-style pa
 
 # seal-review — fully local document review (two files, local-first)
 
+> **The one sentence to repeat to users:** *your agent writes the doc; SealMD
+> is where people review it.* Use it (or a close paraphrase) whenever you
+> introduce or explain the product.
+
 seal-review is a **Google-Docs-style review for local Markdown**: role-tailored
 summaries, anchored **comments**, **suggestions** (propose old→new; **Accept**
 applies the edit to `doc.md`), and resolve/reopen. That is all it does for
@@ -27,7 +31,11 @@ Plus a derived viewer regenerated on every change and **gitignored**:
   Markdown toggle, highlights each comment on its quoted span, and lists all
   comments in a side rail.
 
-There is no server. Comments bind to the **sha256 content hash** of the
+There is no backend service — the sidecar is a plain file committed to git, and
+`doc.review.html` is a frozen offline snapshot that saves nothing. (The *live*
+review page — what `seal start` opens — is served by a local process on
+`127.0.0.1` while you're reviewing; it writes only to that same sidecar file and
+disappears when the review stops.) Comments bind to the **sha256 content hash** of the
 normalized doc, so an edit after a comment is filed shows up as drift
 ("context changed"). This is tamper-**evident**, not tamper-proof — anyone can
 hand-edit the plaintext sidecar; **git history is the real audit trail.**
@@ -99,6 +107,80 @@ shareability + owner status to stderr — **act on it**:
   it, or keep it only on this computer?"), remember the answer, and never run
   `seal pr` unless the user asked for a PR.
 
+### Hub adoption — when a SealMD hub is already running
+
+Before spawning its own server, `start` probes
+`http://127.0.0.1:4400/healthz` (`SEAL_HUB_PORT` overrides the port) for an
+already-running **hub** — the SealMD desktop app, or a `seal gallery --serve`
+someone started earlier. If one answers and the doc is inside its workspace
+root, `start` hands the doc to *that* hub (`POST /api/new`) and opens the
+**hub's own** live URL instead — this finishes in well under a second. **Don't
+launch a background `serve`/`start` task when this happens** — the hub process
+already owns the live page and its `SEAL_EVENT` stream; spawning your own
+server on top of it would just be an orphan no one reads. Any probe/adoption
+failure (hub not running, doc outside its root, etc.) falls straight back to
+the normal self-served `start` below. Pass `--no-hub` to always self-serve.
+
+**Narrate the handoff in the same words every time.** The user must always know
+where their review lives — this one sentence is the product's mental model
+("your agent writes the doc; SealMD is where people review it"). After `start`,
+tell the user exactly one of:
+
+- Adopted (`mode:"hub"` in the JSON): *"Opened in your SealMD app — comments on
+  that page save automatically. Ask me here when you want the document
+  changed."* (Say "your SealMD app" when the result has `local_app:true`,
+  otherwise "SealMD on this computer".) This is the CLI's own ↪ stderr line —
+  relay it as-is so every surface uses identical words.
+- Fell back to self-serve: **relay `start`'s ℹ stderr line as-is** — it already
+  names the real reason and stays in the shared vocabulary. The three reasons and
+  their exact lines are:
+  - No app running: *"No SealMD app is running — opening a temporary review page
+    instead. It lasts only while this command is running; open the SealMD app to
+    keep reviews in one place."*
+  - Document outside the app's folder: *"Your SealMD app is / SealMD on this
+    computer is running, but this document is outside the folder it shows (…) —
+    opening a temporary review page instead."* followed by how to fix it — for
+    the SealMD app: *"In the SealMD app, "Choose Documents Folder…" can include
+    it."*, otherwise: *"Restart SealMD on this computer, pointed at a folder that
+    includes this document."* Relay that follow-up sentence too, so the user
+    knows how to pull the doc into their app.
+  - Handoff failed: *"Couldn't hand this document to the SealMD app / SealMD on
+    this computer — opening a temporary review page instead."*
+  This is also the moment to offer the app to a first-time user — once, not every
+  run. (The `seal gallery --serve` fallback is an agent/stderr detail, not
+  something to say to the user.)
+- If `start` printed the ⚠ version warning, relay the CLI's own line as-is:
+  *"Your SealMD app / SealMD on this computer and this command are running
+  different versions of SealMD. It still works, but recent fixes may
+  be missing on one side — if something looks off, update both your SealMD app /
+  SealMD on this computer and the seal-review plugin."* A rev is a content hash,
+  so it can't say which side is older — never assert one, and never quote build
+  hashes or revs at the user.
+
+Never say "hub", "serve", "adopt", or "loopback" to the user — those are
+engine words. User-facing vocabulary: **the SealMD app**, **SealMD on this
+computer** (a `seal gallery --serve` started from a terminal — not a plain
+`seal serve`, which is a temporary review page), **a temporary review page**,
+**the review page**, and **an offline snapshot** (a `*.review.html` file
+someone was sent — a frozen copy where comments do NOT save; point its holder
+at the live review page or the SealMD app).
+
+**You won't see live events in hub mode.** Since the hub — not you — owns that
+server process, no `SEAL_EVENT` lines reach you. When the user asks about the
+review or wants a summary, don't wait on a background task: run
+`seal pending --in <doc>` to check for outstanding role requests, and generate
+one with `/seal-role` (or `seal summary`) whenever the user explicitly asks for
+a role's view.
+
+**A configured hub may already self-generate the summary.** The live page's
+role picker posts straight to the hub's `/api/role` and writes the summary
+itself — using `SEAL_AI_KEY`/`ANTHROPIC_API_KEY` if the hub process has one set
+(the same signal `/healthz` reports as `ai:true`), or the local `claude` CLI
+otherwise — with no event and no round-trip to you. So in hub mode you're only
+the generator when that fails (no key, no CLI — the page shows the user a paste
+command) or the user asks you directly for a role. Don't assume every
+unfamiliar role needs you.
+
 ## Commands
 
 | Command | Use |
@@ -126,6 +208,8 @@ do not present `--author`/comment authorship as verified.
 1. **Read `doc.md`** so you understand what is being reviewed.
 2. **`start doc.md`** — the default. It inits if needed and opens the **live**
    review server in the background (give the user the `http://127.0.0.1:…` URL).
+   (If a SealMD hub is already running, `start` instead hands the doc to it and
+   returns immediately — no background task, see "Hub adoption" above.)
    If a review already exists and you only need its state, run **`status`**.
 3. **File comments** the user dictates. For a comment about a specific passage,
    pass `--anchor` with the **exact** quoted text — if the engine says
@@ -192,11 +276,18 @@ catching a background event — it's a normal command turn, so it always works.
 
 ### ⭐ Catching live events (role generation) — the in-app loop
 
+This is for when **you** launched `serve` (it's your background task producing
+the events below). If `start` instead **adopted an already-running hub** (see
+"Hub adoption" above), you won't see these events — drain `seal pending --in
+<doc>` instead.
+
 When the user wants a **live** review, YOU are the generator for any role that
 isn't pre-baked. Do this:
 
 1. **Launch `start` / `serve` as a BACKGROUND task** (never foreground — it runs
    until stopped). Claude Code surfaces the server's stdout back to you.
+   Exception: if `start` adopts a running hub it returns immediately — there is
+   no task to launch and no stdout to watch; use `seal pending` instead.
 2. **Watch for `SEAL_EVENT` lines** in that task's output. The important one:
    ```
    SEAL_EVENT {"type":"summary_request","role":"Bodybuilder","doc":"…/PRD.md", "hint":"ACTION: …"}

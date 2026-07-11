@@ -464,6 +464,15 @@ function cardActions(c) {
   // accepted is terminal: the suggestion is already in the doc. Show that on any
   // status (a reopened-after-accept comment must not re-offer a broken Accept).
   if (c.accepted) return '<div class="cacc">✓ applied to the document</div>';
+  // Addressed = the agent fixed the doc and awaits the human's word. The badge
+  // renders everywhere (static included); Confirm (→ resolved) and Reopen (→ open)
+  // are serve-only like every other mutation.
+  if (c.status === 'addressed') {
+    const badge = '<div class="cbadge addr">✓ Addressed by agent</div>';
+    return RENDER_MODE === 'serve'
+      ? `${badge}<div class="cactions owneract"><button class="btn primary tiny" data-confirm="${escapeHtml(c.id)}">Confirm</button><button class="btn ghost tiny" data-reopen="${escapeHtml(c.id)}">Reopen</button></div>`
+      : badge;
+  }
   // Resolved comments keep a Reopen affordance (hosted parity) so a dismissal is
   // reversible from the page, not only via the CLI. Static export stays button-free.
   if (c.status === 'resolved') return RENDER_MODE === 'serve'
@@ -496,7 +505,9 @@ function card(c) {
   const threadHtml = thread ? `<div class="thread">${thread}</div>` : '';
 
   if (isSug) {
-    const badge = disposed ? '<span class="sg-badge no">resolved</span>' : '<span class="sg-badge open">open</span>';
+    const badge = disposed ? '<span class="sg-badge no">resolved</span>'
+      : c.status === 'addressed' ? '<span class="sg-badge addr">addressed</span>'
+      : '<span class="sg-badge open">open</span>';
     const old = c.anchor ? c.anchor.quote : '';
     return `<div class="card sg${disposed ? ' disposed' : ''}" id="card-${escapeHtml(c.id)}" data-cmt-id="${escapeHtml(c.id)}"${anchorAttrs}>
   <div class="chead"><span class="av agent">${avInitials(c.author)}</span>
@@ -602,6 +613,22 @@ export function renderReviewPage({
     : `<button type="button" class="src" id="srcChip" title="Reveal ${escapeHtml(srcName)} in your file manager">${escapeHtml(srcName)}</button>`;
   const verChip = `v·${escapeHtml(contentHash.slice(0, 7))}`;
 
+  // Provenance chip — every page says WHO is serving it, in words a non-developer
+  // can act on. This is the "which mode am I in" answer that used to live nowhere.
+  // Each state gets its own glyph AND spells the save/no-save answer in the
+  // VISIBLE label (tooltips don't exist on touch, and screen readers announce the
+  // text, not the title): 🟢 = live, comments save; ⏳ = live but short-lived,
+  // comments still save; 📄 = frozen file, nothing saves. A padlock is avoided —
+  // it misreads as "locked/read-only" — so privacy ("private to this computer")
+  // lives in the plain-words tooltip.
+  const provChip = mode !== 'serve'
+    ? '<span class="src" aria-label="Review location: offline snapshot, read-only — comments do not save here" title="A frozen copy: comments typed here do not save. Ask whoever sent it for the live review link — or open the document in SealMD">📄 offline snapshot · read-only</span>'
+    : localApp
+      ? '<span class="src" aria-label="Review location: the SealMD app on this computer — comments save automatically" title="This page belongs to the SealMD app, private to this computer — comments save automatically">🟢 SealMD app · comments save</span>'
+      : hubUrl
+        ? '<span class="src" aria-label="Review location: SealMD running on this computer — comments save automatically" title="This page belongs to SealMD started from a terminal, private to this computer — comments save automatically">🟢 SealMD on this computer · comments save</span>'
+        : '<span class="src" aria-label="Review location: a temporary review page — comments still save, only the page itself is short-lived" title="A temporary review page — comments save to the review file, but the page itself goes away when the review stops running. Open the SealMD app to keep reviews in one place">⏳ temporary review page · comments still save</span>';
+
   // ---- role data: key everything by slug(label) -----------------------------
   const roleMap = {};   // slug -> ready inner html
   const roleLabels = {}; // slug -> human label
@@ -699,6 +726,12 @@ export function renderReviewPage({
   const sugCount = suggestions.length;
   const totalCount = comms.length;
   const hasDisposed = comms.some((c) => c.status === 'resolved');
+  // Agent-addressed comments awaiting the human's Confirm/Reopen. The #addrNote
+  // container always renders (empty when 0) so liveRefresh can swap it in place.
+  const addressedCount = comms.filter((c) => c.status === 'addressed').length;
+  const addressedNote = addressedCount
+    ? `<div class="addr-note">${addressedCount} addressed · awaiting your confirmation</div>`
+    : '';
   // Always land the reviewer on the Comments pane (composer + empty-state prompt),
   // the most common first task; Change Brief stays available as a secondary tab.
   const railStart = 'comments';
@@ -1093,6 +1126,9 @@ export function renderReviewPage({
   .sg-badge{font-size:10.5px;font-weight:700;border-radius:999px;padding:1px 7px;margin-left:auto}
   .sg-badge.open{background:var(--violet-soft);color:var(--violet)}
   .sg-badge.no{background:#fbeae6;color:#c1432e}
+  .sg-badge.addr{background:var(--ok-soft);color:var(--ok)}
+  .cbadge.addr{font-size:11px;color:var(--ok);margin-top:8px;font-weight:600}
+  .addr-note{background:var(--ok-soft);color:var(--ok);border-radius:8px;padding:7px 11px;font-size:12.5px;font-weight:600;margin:0 0 10px}
   .sg-q{font-size:12px;color:var(--muted);text-decoration:line-through;border-left:2px solid var(--line);padding-left:8px;margin:6px 0 3px}
   .sg-prop{font-size:14px;color:var(--ink);background:var(--violet-soft);border-radius:7px;padding:7px 10px}
   .sg-arrow{color:var(--violet);font-weight:700;margin-right:4px}
@@ -1134,7 +1170,7 @@ export function renderReviewPage({
   .offline-banner{position:fixed;top:0;left:0;right:0;z-index:200;background:#b3261e;color:#fff;text-align:center;padding:7px 14px;font-size:12.5px;font-weight:600;box-shadow:var(--shadow-card)}
   .offline-banner code{background:rgba(255,255,255,.18);border-radius:3px;padding:0 4px}
   .opt-pending{opacity:.6}
-  body.offline #cmtPost,body.offline #scPost,body.offline [data-accept],body.offline [data-dismiss],body.offline #selbtn{pointer-events:none;opacity:.45}
+  body.offline #cmtPost,body.offline #scPost,body.offline [data-accept],body.offline [data-dismiss],body.offline [data-confirm],body.offline #selbtn{pointer-events:none;opacity:.45}
   body.offline #cmtInput,body.offline #scInput{opacity:.6;pointer-events:none}
   .railjump{position:fixed;right:16px;bottom:64px;z-index:81;display:none;align-items:center;gap:7px;background:var(--ink);color:var(--paper);padding:8px 12px;border-radius:var(--r-pill);font-size:12px;font-weight:600;text-decoration:none;box-shadow:var(--shadow-pop);cursor:pointer}
   .railjump:hover{background:var(--ink-press)}
@@ -1289,9 +1325,9 @@ export function renderReviewPage({
       <div class="readprompt">
       </div>
       <span class="spacer"></span>
-      ${(!gitRemote && canCommit) ? `<button class="ghost" id="needRemote" title="This repo has no remote — add one (or paste a repo) to share">↗ Add a repo to share</button>` : ''}
+      ${(!gitRemote && canCommit) ? `<button class="ghost" id="needRemote" title="This document isn’t on GitHub yet — connect it to share the review">↗ Connect to GitHub to share</button>` : ''}
       <button class="ghost" id="shareBtn" title="Share this review">↗ Share</button>
-      <button class="ghost" id="themeBtn" title="Toggle theme">◐</button>
+      <button class="ghost" id="themeBtn" title="Toggle theme" aria-label="Toggle theme">◐</button>
       ${mode === 'serve' ? `<div class="hmenu" id="moreMenu">
         <button class="ghost" id="moreBtn" type="button" aria-haspopup="true" aria-expanded="false" title="More" aria-label="More actions">···</button>
         <div class="hm-list" id="moreList" role="menu" hidden>
@@ -1302,7 +1338,7 @@ export function renderReviewPage({
           <button data-act="reload" role="menuitem">Reload</button>
         </div>
       </div>` : ''}
-      <span class="src" title="${mode === 'serve' ? 'local server, loopback-only + token-authenticated' : 'this file makes no network calls'}">🔒 ${mode === 'serve' ? 'local' : 'offline'}</span>
+      ${provChip}
     </div>
     <div class="substrip">
       ${srcChip}
@@ -1371,6 +1407,7 @@ export function renderReviewPage({
           <pre class="cmt-out" id="cmtOut"></pre>
         </div>
         ${hasDisposed ? `<div class="cfilter" id="cFilter"><button data-cf="open" class="on">Open</button><button data-cf="dismissed">Dismissed</button><button data-cf="all">All</button></div>` : ''}
+        <div id="addrNote">${addressedNote}</div>
         <div id="suggBox">${suggestionsHtml}</div>
         <div class="cards" id="cards">${cardsHtml}</div>
         <div id="railExtra">${unanchoredNote}${railEmpty}</div>
@@ -1381,7 +1418,7 @@ export function renderReviewPage({
 
 <a class="railjump" id="railJump" href="#railSeg">Brief &amp; comments${totalCount ? `<span class="rj-count">${totalCount}</span>` : ''}</a>
 
-<div class="offline-banner" id="offlineBanner" hidden>⚠ Disconnected from <code>seal serve</code> — comments, suggestions &amp; edits are paused until it reconnects.</div>
+<div class="offline-banner" id="offlineBanner" hidden>⚠ Disconnected — ${localApp ? 'the SealMD app' : 'the review page'} went offline; comments, suggestions &amp; edits are paused until it's back.</div>
 <div class="toast" id="toast"></div>
 <div class="cmdk" id="cmdk" hidden><div class="cmdk-box"><input id="cmdkInput" type="text" placeholder="Type a command…" autocomplete="off" spellcheck="false"><div class="cmdk-list" id="cmdkList" role="listbox"></div></div></div>
 
@@ -1610,14 +1647,16 @@ function generateRoleLive(label,near){
   setActiveRole(near,label);
   // On failure: the desktop app has its own AI, so a paste-into-Claude-Code fallback
   // makes no sense there — just report the error (hosted behaves the same way).
-  const onFail=(msg)=>{note.remove();toast('Error: '+msg);if(!SEAL.localApp)showPasteCommand(label,near);else applyRole(near);};
+  // server-side generation errors keep their own message; a NETWORK failure goes
+  // through netFail so the surface name matches the chip (never a raw e.message)
+  const onFail=(msg)=>{note.remove();if(msg)toast(msg);if(!SEAL.localApp)showPasteCommand(label,near);else applyRole(near);};
   fetch('/api/role',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({role:label})})
     .then(r=>r.json())
     .then(j=>{
       if(j.ok){try{sessionStorage.setItem('seal-role',slugifyRole(label))}catch(e){}location.reload();}
-      else onFail(j.error||'generation failed');
+      else onFail(j.error||'The summary didn\'t generate — try that role again.');
     })
-    .catch(e=>onFail(e.message));
+    .catch(e=>{netFail(e,"the summary didn't generate.");onFail(null);});
 }
 
 // The single role-switch entry point (reused by .rp-opt clicks and #lensForm submit).
@@ -1740,7 +1779,7 @@ async function liveRefresh(){
     const html=await (await fetch('/',{credentials:'same-origin'})).text();
     const doc=new DOMParser().parseFromString(html,'text/html');
     const repl=(id)=>{const a=document.getElementById(id),b=doc.getElementById(id);if(a&&b)a.innerHTML=b.innerHTML;};
-    repl('cards');repl('suggBox');repl('railExtra');repl('page');
+    repl('cards');repl('suggBox');repl('addrNote');repl('railExtra');repl('page');
     const nc=doc.getElementById('cmtCnt'),cc=document.getElementById('cmtCnt');
     if(nc&&cc){cc.textContent=nc.textContent;cc.style.display=(nc.textContent&&nc.textContent!=='0')?'':'none';}
     const ns=doc.getElementById('sugCnt'),cs=document.getElementById('sugCnt');
@@ -1807,7 +1846,7 @@ function setOnline(on){
   on=!!on;if(ONLINE===on)return;ONLINE=on;
   document.body.classList.toggle('offline',!on);
   const b=document.getElementById('offlineBanner');if(b)b.hidden=on;
-  if(!on)toast('Disconnected — comments paused until seal serve is back');
+  if(!on)toast('Disconnected — comments are paused until '+surfaceName()+' is back');
   else toast('Reconnected');
 }
 // last doc hash + summary signature the page is showing
@@ -1904,10 +1943,16 @@ function buildAgent(){const who=cAuthor||'me';const q=curQuote?(' on "'+curQuote
 function buildCli(){const a=['comment','--in',shq(SEAL.docPath),'--author',shq(cAuthor||'me')];if(curQuote)a.push('--anchor',shq(curQuote));if(curMode==='suggest')a.push('--suggest',shq(scSuggest.value.trim()));a.push('--body',shq(scInput.value.trim()));return 'node '+shq(SEAL.enginePath)+' '+a.join(' ');}
 const TOAST_CHECK=${JSON.stringify(ICONS.check)};
 function toast(m,spin){const t=document.getElementById('toast');t.innerHTML=(spin?'<span class="sk-spin"></span>':'<span class="ts">'+TOAST_CHECK+'</span>')+'<span>'+escapeText(m)+'</span>';t.classList.add('on');setTimeout(()=>t.classList.remove('on'),1900);}
+// Every network-failure toast names the SAME surface the provenance chip does:
+// "the SealMD app" when this page belongs to the app, else the mode-agnostic
+// "the review page" (the disconnect banner's term). Raw errors go to the
+// console for debugging — never into a toast a non-technical reviewer reads.
+function surfaceName(){return SEAL.localApp?'the SealMD app':'the review page';}
+function netFail(e,what){console.error(e);setOnline(false);toast("Couldn't reach "+surfaceName()+" — "+what+" Check it's still running, then try again.");}
 scPost.onclick=async()=>{
   try{localStorage.setItem('seal-author',cAuthor)}catch(e){}
   if(isServe){
-    if(!ONLINE){toast('Disconnected — reconnect seal serve to comment');return;}
+    if(!ONLINE){toast('Disconnected — comments are paused until '+surfaceName()+' is back');return;}
     const bodyTxt=scInput.value.trim();const anchor=curQuote||null;
     // Suggestions: server owns the (tracked-change) markup → POST then liveRefresh.
     if(curMode==='suggest'){
@@ -1915,7 +1960,7 @@ scPost.onclick=async()=>{
       try{const res=await fetch('/api/comment',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)});const j=await res.json();
         if(j.ok){toast('Suggestion sent');sc.hidden=true;scInput.value='';scSuggest.value='';liveRefresh();}
         else toast('Error: '+(j.error||'unknown'));}
-      catch(e){setOnline(false);toast('Server error: '+e.message);}
+      catch(e){setOnline(false);netFail(e,"that didn't save.");}
       return;
     }
     // Comment: optimistic — show instantly, POST in the background, reconcile/rollback.
@@ -1925,7 +1970,7 @@ scPost.onclick=async()=>{
     try{const res=await fetch('/api/comment',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({author:cAuthor||'me',body:bodyTxt,anchor})});const j=await res.json();
       if(j.ok){confirmOpt(tmp,j.id);toast('Comment saved');}
       else{removeOpt(tmp);toast('Error: '+(j.error||'unknown'));}}
-    catch(e){removeOpt(tmp);setOnline(false);toast('Server error: '+e.message);}
+    catch(e){removeOpt(tmp);setOnline(false);netFail(e,"that didn't save.");}
     return;
   }
   const txt=buildAgent();
@@ -1945,13 +1990,13 @@ if(cmtPost){
     try{localStorage.setItem('seal-author',who)}catch(e){}
     const bodyTxt=cmtInput.value.trim();if(!bodyTxt){cmtInput.focus();return;}
     if(isServe){
-      if(!ONLINE){toast('Disconnected — reconnect seal serve to comment');return;}
+      if(!ONLINE){toast('Disconnected — comments are paused until '+surfaceName()+' is back');return;}
       const tmp='tmp-'+(++optSeq);appendOpt({id:tmp,author:who,body:bodyTxt,anchor:null});
       cmtInput.value='';
       try{const res=await fetch('/api/comment',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({author:who,body:bodyTxt,anchor:null})});const j=await res.json();
         if(j.ok){confirmOpt(tmp,j.id);toast('Comment saved');}
         else{removeOpt(tmp);cmtInput.value=bodyTxt;toast('Error: '+(j.error||'unknown'));}}
-      catch(e){removeOpt(tmp);cmtInput.value=bodyTxt;setOnline(false);toast('Server error: '+e.message);}
+      catch(e){removeOpt(tmp);cmtInput.value=bodyTxt;setOnline(false);netFail(e,"that didn't save.");}
       return;
     }
     const txt='seal-review: comment — "'+bodyTxt+'" (by '+who+')';
@@ -2045,7 +2090,7 @@ function renderShare(){
       '<div class="sharebtns">'+
         '<button class="btn primary tiny" id="copyAllCmts">Copy all my comments</button>'+
         '<button class="btn ghost tiny" id="emailCmts">Email to owner</button></div></div>';
-    html+='<div class="opt"><b>📄 Forward this file</b><p>This whole page is one HTML file — email or Slack the file itself. It opens offline, nothing to install. For a live page where everyone\\'s comments land in one place, run <code>seal serve</code> in the doc folder.</p></div>';
+    html+='<div class="opt"><b>📄 Forward this file</b><p>This whole page is one HTML file — email or Slack the file itself. It opens offline, nothing to install. For a live page where everyone\\'s comments land in one place, open the document in SealMD (or run <code>seal serve</code> in the doc folder).</p></div>';
   }
   // Public read-only share link. Needs a sealmd.net account, but only ONCE: the
   // first "Get public link" opens the browser to sign in (Google or an email
@@ -2073,7 +2118,7 @@ function renderShare(){
         const pc=document.getElementById('prCopy');if(pc)pc.onclick=()=>navigator.clipboard.writeText(j.url).then(()=>toast('PR link copied'));
         toast(j.created?'PR opened ✓':'PR updated ✓');}
       else{toast('Error: '+(j.error||'PR failed'));prGo.textContent='Commit & open PR';prGo.disabled=false;}}
-    catch(e){toast('Error: '+e.message);prGo.textContent='Commit & open PR';prGo.disabled=false;}
+    catch(e){netFail(e,"the PR didn't open.");prGo.textContent='Commit & open PR';prGo.disabled=false;}
   };
   // One-click public link: first POST returns needs_consent + notice → inline
   // confirm; second POST (confirm:true) uploads and hands back the link.
@@ -2087,7 +2132,7 @@ function renderShare(){
       document.getElementById('shareLinkRetry').onclick=()=>renderShare();};
     const post=async confirm=>{
       try{return await(await fetch('/api/share',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(confirm?{confirm:true}:{})})).json();}
-      catch(e){return {ok:false,error:e.message};}};
+      catch(e){console.error(e);return {ok:false,error:"Couldn't reach "+surfaceName()+" — check it's still running."};}};
     // agreed: the consent click sticks for this dialog session, so the auto-retry
     // after browser-connect goes straight to upload instead of re-asking.
     let agreed=false,connPoll=null;
@@ -2096,7 +2141,7 @@ function renderShare(){
       stopPoll();
       row.innerHTML='<p style="color:var(--muted);font-size:12px">Working…</p>';
       const j=await post(agreed);
-      if(!j.ok){if(j.code==='no_token'){connectUI();return;}fail(j.error||'share failed');return;}
+      if(!j.ok){if(j.code==='no_token'){connectUI();return;}fail(j.error||'Share failed — try again');return;}
       if(j.url){showLink(j);return;}
       if(j.needs_consent){
         // the notice's CTA sentence is for the CLI; here the button IS the CTA
@@ -2108,7 +2153,7 @@ function renderShare(){
           const k=await post(true);
           if(k.ok&&k.url)showLink(k);
           else if(k.code==='no_token')connectUI();
-          else fail(k.error||'share failed');
+          else fail(k.error||'Share failed — try again');
         };
       }
     };
@@ -2119,8 +2164,8 @@ function renderShare(){
         '<button class="btn primary tiny" id="connGo">Connect sealmd.net account</button>';
       document.getElementById('connGo').onclick=async()=>{
         const g=document.getElementById('connGo');g.textContent='Waiting for the other tab…';g.disabled=true;
-        let s;try{s=await(await fetch('/api/connect/start',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).json();}catch(e){s={ok:false,error:e.message};}
-        if(!s.ok){fail(s.error||'could not start connect');return;}
+        let s;try{s=await(await fetch('/api/connect/start',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).json();}catch(e){console.error(e);s={ok:false,error:"Couldn't reach "+surfaceName()+" — check it's still running."};}
+        if(!s.ok){fail(s.error||"Couldn't start the sign-in — try again");return;}
         window.open(s.url,'_blank','noopener');
         row.insertAdjacentHTML('beforeend',
           '<p style="font-size:12px;color:var(--muted);margin-top:10px">Tab did not connect? Paste the token here instead:</p>'+
@@ -2130,12 +2175,12 @@ function renderShare(){
           const v=document.getElementById('connTok').value.trim();if(!v)return;
           try{const t=await(await fetch('/api/connect/token',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token:v})})).json();
             if(t.ok){toast('Token saved ✓');runShare();}else toast('Error: '+(t.error||'invalid token'));}
-          catch(e){toast('Error: '+e.message);}
+          catch(e){netFail(e,"the token didn't save.");}
         };
         const t0=Date.now();
         connPoll=setInterval(async()=>{
           if(!row.isConnected){stopPoll();return;}
-          if(Date.now()-t0>5*60*1000){stopPoll();fail('connect timed out — try again');return;}
+          if(Date.now()-t0>5*60*1000){stopPoll();fail('Sign-in timed out — try again');return;}
           try{const st=await(await fetch('/api/connect/status')).json();
             if(st.connected){stopPoll();toast('sealmd.net connected ✓');runShare();}}catch(e){}
         },2000);
@@ -2152,7 +2197,7 @@ function renderShare(){
     try{const j=await(await fetch('/api/autocommit',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({on:next})})).json();
       if(j&&j.ok){SEAL.autoCommit=j.auto_commit;autoPush.checked=j.auto_commit;if(j.auto_commit){const sn=document.getElementById('shareNudge');if(sn)sn.hidden=true;}toast(j.auto_commit?'Auto push on — sidecar pushed after each change':'Auto push off');}
       else{autoPush.checked=!next;toast('Error: '+((j&&j.error)||'failed'));}}
-    catch(e){autoPush.checked=!next;toast('Error: '+e.message);}
+    catch(e){autoPush.checked=!next;netFail(e,"the setting didn't change.");}
     finally{autoPush.disabled=false;if(autoPushLbl)autoPushLbl.removeAttribute('aria-disabled');}
   };
   // Copy the ready-to-send note (no visible text box).
@@ -2254,7 +2299,7 @@ function editCollectMarkdown(){
 }
 function editSaveDoc(commit){
   if(!isServe)return;
-  if(!ONLINE){editSetLabel('error');toast('Disconnected — reconnect seal serve first');return;}
+  if(!ONLINE){editSetLabel('error');toast('Disconnected — wait for '+surfaceName()+' to come back, then try again');return;}
   if(editSaving){editSavePending=true;return;}
   var md=editCollectMarkdown();if(md==null)return;
   editSaving=true;editSetLabel('saving');
@@ -2270,7 +2315,7 @@ function editSaveDoc(commit){
         else if(commit){toast('Document saved');}
       }else{editSavePending=false;editSetLabel('error');toast('Save failed: '+((j&&j.error)||'error'));}
     })
-    .catch(function(e){editSaving=false;editSetLabel('error');toast('Save error: '+e.message);});
+    .catch(function(e){editSaving=false;editSetLabel('error');netFail(e,"your edit wasn't saved.");});
 }
 function editScheduleSave(){clearTimeout(editSaveT);editSaveT=setTimeout(function(){editSaveDoc(false);},1200);}
 // a hover "+" inserter sits in the gap after each block (edit mode) to add a section there
@@ -2320,7 +2365,7 @@ function editSyncModeLabel(m){
 }
 function sealEnterEdit(){
   if(!isServe||body.classList.contains('editing-on'))return;
-  if(!ONLINE){toast('Disconnected — reconnect seal serve first');return;}
+  if(!ONLINE){toast('Disconnected — wait for '+surfaceName()+' to come back, then try again');return;}
   body.classList.remove('view-md');
   body.classList.add('editing-on');
   editSetBlocksEditable(true);
@@ -2377,7 +2422,7 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape')sealCloseChr
     lbl.textContent=mode==='write'?'Writing':mode==='markdown'?'Markdown':'Reviewing';}
   async function toMarkdown(){
     try{const j=await(await fetch('/api/rawdoc')).json(); if(!j||!j.ok){toast('Could not load the source');return;} mdSrc.textContent=j.markdown;}
-    catch(e){toast('Load error: '+e.message);return;}
+    catch(e){netFail(e,"the Markdown didn't load.");return;}
     sealExitEdit();
     body.classList.add('view-md');setActive('markdown');
   }
@@ -2394,10 +2439,10 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape')sealCloseChr
 (function(){
   if(!isServe)return;
   function copy(t,msg){if(navigator.clipboard)navigator.clipboard.writeText(t).then(()=>toast(msg));else toast(t);}
-  async function copyMd(){try{const j=await(await fetch('/api/rawdoc')).json();if(j&&j.ok)copy(j.markdown,'Markdown copied');}catch(e){toast('Error: '+e.message);}}
-  async function commitPush(){if(!ONLINE){toast('Disconnected — reconnect seal serve first');return;}toast('Committing…');
-    try{const j=await(await fetch('/api/commit',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).json();
-      toast(j&&j.ok?(j.pushed?'Committed & pushed':'Committed'):'Commit failed: '+((j&&j.error)||'error'));}catch(e){toast('Error: '+e.message);}}
+  async function copyMd(){try{const j=await(await fetch('/api/rawdoc')).json();if(j&&j.ok)copy(j.markdown,'Markdown copied');}catch(e){netFail(e,"the Markdown didn't copy.");}}
+  // One commit implementation for every entry point (Share dialog, ··· menu, ⌘K):
+  // doCommit owns the wording, so no path can drift back to raw server strings.
+  async function commitPush(){if(!ONLINE){toast('Disconnected — wait for '+surfaceName()+' to come back, then try again');return;}toast('Committing…');await doCommit(true);}
   const mode=(m)=>()=>{const b=document.querySelector('#mmList button[data-mode="'+m+'"]');if(b){document.getElementById('mmList').hidden=false;b.click();}};
   // command registry for the palette
   const cmds=[
@@ -2451,11 +2496,11 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape')sealCloseChr
   }
 })();
 async function ownerPost(url,payload,msg){
-  if(!ONLINE){toast('Disconnected — reconnect seal serve first');return;}
+  if(!ONLINE){toast('Disconnected — wait for '+surfaceName()+' to come back, then try again');return;}
   try{const j=await(await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)})).json();
     if(j&&j.ok){toast(msg);liveRefresh();}
     else toast('Error: '+((j&&j.error)||'failed'));}
-  catch(e){setOnline(false);toast('Server error: '+e.message);}
+  catch(e){setOnline(false);netFail(e,"that didn't save.");}
 }
 // ---- inline reply composer (serve mode): Reply button reveals a textarea that
 // POSTs to the existing /api/reply; liveRefresh() then re-renders the thread. ----
@@ -2483,6 +2528,7 @@ async function sendReply(btn){
 document.addEventListener('click',e=>{
   const ac=e.target.closest('[data-accept]');if(ac){e.preventDefault();e.stopPropagation();ownerPost('/api/accept',{id:ac.dataset.accept},'Suggestion applied to doc.md');return;}
   const ds=e.target.closest('[data-dismiss]');if(ds){e.preventDefault();e.stopPropagation();ownerPost('/api/dismiss',{id:ds.dataset.dismiss},'Comment dismissed');return;}
+  const cf=e.target.closest('[data-confirm]');if(cf){e.preventDefault();e.stopPropagation();ownerPost('/api/resolve',{id:cf.dataset.confirm},'Confirmed — comment resolved');return;}
   const ro=e.target.closest('[data-reopen]');if(ro){e.preventDefault();e.stopPropagation();ownerPost('/api/reopen',{id:ro.dataset.reopen},'Comment reopened');return;}
   const rp=e.target.closest('[data-reply]');if(rp){e.preventDefault();e.stopPropagation();openReplyBox(rp);return;}
   const rs=e.target.closest('[data-rsend]');if(rs){e.preventDefault();e.stopPropagation();sendReply(rs);return;}
@@ -2492,10 +2538,10 @@ document.addEventListener('click',e=>{
 // ---- filename chip: reveal doc.md in the OS file manager (GitHub variant is a plain <a>) ----
 const srcChipEl=document.getElementById('srcChip');
 if(srcChipEl&&srcChipEl.tagName==='BUTTON')srcChipEl.onclick=async()=>{
-  if(SEAL.mode!=='serve'){toast('Run seal serve to open the file from this page');return;}
+  if(SEAL.mode!=='serve'){toast('Available on the live review page only — this is an offline snapshot');return;}
   try{const j=await(await fetch('/api/reveal-doc',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).json();
     toast(j.ok?'Revealed '+(SEAL.srcName||'the file')+' in your file manager':'Could not reveal: '+(j.error||'error'));}
-  catch(e){toast('Error: '+e.message);}
+  catch(e){netFail(e,"the file didn't open.");}
 };
 
 // ---- copy a /sealmd:seal-role command to paste into Claude Code ----
@@ -2511,9 +2557,10 @@ async function doCommit(loud){
   if(cg){cg.disabled=true;cg.textContent='Committing…';}
   try{const j=await(await fetch('/api/commit',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({push:true})})).json();
     if(j.ok){SEAL.dirty=false;
-      if(loud)toast(j.committed?(j.pushed?'Committed & pushed ✓':'Committed ✓ ('+(j.push_error||'no remote — not pushed')+')'):'Nothing to commit');}
-    else if(loud)toast('Error: '+(j.error||'commit failed'));}
-  catch(e){if(loud)toast('Commit error: '+e.message);}
+      if(loud)toast(j.committed?(j.pushed?'Committed & pushed ✓':'Saved on this computer ✓ (not connected to GitHub, so nothing was sent there)'):'Nothing to commit');
+      if(j.committed&&!j.pushed&&j.push_error)console.error(j.push_error);}
+    else if(loud)toast('Commit failed — check the review is still running, then try again.');}
+  catch(e){if(loud)netFail(e,"the commit didn't run.");else console.error(e);}
   if(cg){cg.disabled=false;cg.textContent='Commit & push now';}
 }
 // "Your comments aren't shared yet" nudge — commit & push inline, or dismiss
@@ -2527,7 +2574,7 @@ if(shareNudge){
 }
 // "Add a repo to share" — repo has no remote, so committing wouldn't share anything
 const needRemote=document.getElementById('needRemote');
-if(needRemote)needRemote.onclick=()=>toast('No git remote yet — run “git remote add origin <url>” in the document’s folder, or open the review from a cloned repo, to share via GitHub.');
+if(needRemote)needRemote.onclick=()=>toast('This document isn’t connected to GitHub yet, so the review can’t be shared there. Open it from a repo that’s already on GitHub — or a technical teammate can connect one (git remote add origin).');
 // before closing: only nag if there's a REMOTE to push to (otherwise the review
 // is already saved on disk — committing wouldn't share anything). Always beacon
 // the AI console so it knows the browser closed.

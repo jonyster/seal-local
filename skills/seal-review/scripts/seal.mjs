@@ -699,7 +699,7 @@ function cmdInit() {
 }
 // `start <doc.md>` — the one simple command: init if needed (owner from git),
 // warn about git shareability, then open the live review.
-function cmdStart() {
+async function cmdStart() {
   const doc = docPath();
   const sp = sidecarPath(doc);
   const git = gitInfo(dirname(doc));
@@ -712,8 +712,127 @@ function cmdStart() {
   else console.error(`✓  git repo${git.remote ? ' (' + git.remote + ')' : ''} — commit ${basename(doc)} + ${basename(sp)} so collaborators can view the review.`);
   if (!owner) console.error('⚠  No owner set, and git has no user.name. Set one: `--owner "Name"` (or `git config user.name`). The owner is the doc author / notify target.');
   else console.error(`👤 Owner: ${owner}${initRes ? ` (from ${initRes.ownerSource})` : ''}.`);
+  // Hub adoption: if a gallery hub (`seal gallery --serve`) is already live on the
+  // loopback port and this doc lives inside its workspace root, hand the doc to
+  // THAT process instead of spawning our own live server — so one hub owns every
+  // live page (the desktop app opens each card in a single window). ANY failure
+  // falls through to the status-quo self-served path below; adoption must never
+  // make `start` worse than not trying.
+  if (!flag('no-hub')) {
+    const adopt = await tryAdoptHub(doc, sp);
+    if (adopt.adopted) return;
+    // The teaching moment for the fallback: name what this session is, WHY the
+    // handoff didn't happen, and the durable alternative — in the same words the
+    // page's provenance chip uses. "No app running" when one IS running (just on
+    // a different folder) would be a lie, so each reason gets its own line.
+    if (adopt.reason === 'outside-root') console.error(`ℹ  ${adopt.localApp ? 'Your SealMD app is' : 'SealMD on this computer is'} running, but this document is outside the folder it shows (${adopt.root}) — opening a temporary review page instead. ${adopt.localApp ? 'In the SealMD app, "Choose Documents Folder…" can include it.' : 'Restart SealMD on this computer, pointed at a folder that includes this document.'}`);
+    else if (adopt.reason === 'handoff-failed') console.error(`ℹ  Couldn't hand this document to ${adopt.localApp ? 'the SealMD app' : 'SealMD on this computer'} — opening a temporary review page instead.`);
+    else console.error('ℹ  No SealMD app is running — opening a temporary review page instead. It lasts only while this command is running; open the SealMD app to keep reviews in one place.');
+  }
   START_OPEN = true;
   cmdServe();
+}
+// This CLI's own revision: a content hash of the engine — seal.mjs AND
+// render-core.mjs, since a renderer-only change (page chrome, provenance chip)
+// is exactly the kind of skew the stale-bundled-CLI incident shipped. Cheap,
+// needs no version bumping, and identical bytes ⇒ identical rev. /healthz
+// reports it so an adopting `start` can detect a hub running DIFFERENT code.
+let CLI_REV_CACHE = null;
+function cliRev() {
+  if (CLI_REV_CACHE) return CLI_REV_CACHE;
+  try {
+    const dir = dirname(fileURLToPath(import.meta.url));
+    const h = createHash('sha256');
+    for (const f of ['seal.mjs', 'render-core.mjs']) h.update(readFileSync(join(dir, f)));
+    CLI_REV_CACHE = h.digest('hex').slice(0, 12);
+  } catch { CLI_REV_CACHE = 'unknown'; }
+  return CLI_REV_CACHE;
+}
+// Path containment on the OS's real separator — a hardcoded '/' never matches the
+// backslash paths Windows resolve()/realpathSync() return, wrongly rejecting every
+// doc there. `s` is injectable only so tests can exercise the win32 form from any OS.
+export function underRoot(child, root, s = sep) {
+  return (child + s).startsWith(root.endsWith(s) ? root : root + s);
+}
+// Try to hand `doc` to an already-running gallery hub on the loopback SEAL_HUB_PORT
+// (default 4400). Returns {adopted:true} ONLY when the hub adopted the doc and we
+// emitted the success result + opened its url. Every failure returns
+// {adopted:false, reason} so the caller can say WHY it fell back:
+//   'no-hub'         — nothing (or a foreign server) answered on the port
+//   'outside-root'   — a hub answered but the doc is outside its root (+ root)
+//   'handoff-failed' — hub identified, but /api/new failed or returned a bad url
+// The caller self-serves on all of them; adoption never makes `start` worse.
+async function tryAdoptHub(doc, sp) {
+  const NO_HUB = { adopted: false, reason: 'no-hub' };
+  const port = Number(process.env.SEAL_HUB_PORT) || 4400;
+  const base = `http://127.0.0.1:${port}`;  // loopback only — never trust a remote "hub"
+  try {
+    // 1) identify the hub and learn its workspace root. The `app` marker keeps a
+    // random dev server squatting the port from being mistaken for the seal hub.
+    const hr = await fetch(base + '/healthz', { signal: AbortSignal.timeout(1500) });
+    if (!hr.ok) return NO_HUB;
+    const j = await hr.json();
+    if (!j || j.app !== 'sealmd-hub' || !j.root) return NO_HUB;
+    // Past this point a real hub answered, so failures must NOT claim "no app is
+    // running" — they carry localApp so the fallback line names the right surface.
+    const failed = { adopted: false, reason: 'handoff-failed', localApp: !!j.localApp };
+    // 2) the doc must live INSIDE the hub's root. realpath BOTH sides so a symlinked
+    // component (macOS /tmp → /private/tmp, a symlinked Documents, or a link under
+    // root) can't false-reject a valid doc or smuggle one in from outside — mirrors
+    // the /api/new realpath hardening.
+    let realDoc, realRoot;
+    try { realDoc = realpathSync(doc); } catch { return failed; }
+    try { realRoot = realpathSync(j.root); } catch { return failed; }
+    if (!underRoot(realDoc, realRoot)) return { adopted: false, reason: 'outside-root', root: realRoot, localApp: !!j.localApp };
+    // 3) ask the hub to init + serve the doc; it returns the live url it owns.
+    // Everything from here on is a POST-identification failure: a real hub already
+    // answered /healthz, so if the handoff throws (timeout, dropped connection,
+    // non-JSON/HTML body, a hub too old to have /api/new → 404 whose body isn't
+    // JSON) it must surface as 'handoff-failed' naming the right surface — NOT fall
+    // through to the outer catch, which would lie with "No SealMD app is running".
+    try {
+      const pr = await fetch(base + '/api/new', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path: realDoc }),
+        signal: AbortSignal.timeout(30000),
+      });
+      const pj = await pr.json();
+      if (!pj || pj.ok !== true || !pj.url) return failed;   // no url → hub couldn't serve it; self-serve instead
+      const url = pj.url;
+      // Constrain the hub-returned URL to loopback http: a squatter that faked
+      // /healthz can't send the browser to https://evil.example or a custom
+      // scheme that launches an app. Scheme + host only — the PORT is
+      // legitimately the hub's choice (each doc gets its own serve child), so a
+      // fake hub can still point at another local port; blast radius there is a
+      // local GET in a browser. (Node's URL parser returns IPv6 hostnames WITH
+      // brackets: '[::1]'.)
+      let u; try { u = new URL(url); } catch { return failed; }
+      if (u.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)) return failed;
+      // A hub running different code than this CLI still works (adopt anyway — never
+      // worse than self-serve), but say so LOUDLY: the silent version of this skew is
+      // exactly how the stale-bundled-CLI incident stayed invisible. A rev is a
+      // content hash — it proves the two DIFFER, not which is older — and the stale
+      // side is just as often this marketplace-cached CLI as the hub, so name both
+      // fixes and assert no direction. Plain words, no raw hashes — the agent relays
+      // this line to a non-technical user.
+      const surface = j.localApp ? 'your SealMD app' : 'SealMD on this computer';
+      if (j.rev !== cliRev()) {   // any difference (incl. a hub too old to report `rev`) is skew
+        // sentence-initial position needs the capital; mid-sentence uses `surface` as-is
+        const surfaceCap = surface[0].toUpperCase() + surface.slice(1);
+        console.error(`⚠  ${surfaceCap} and this command are running different versions of SealMD. It still works, but recent fixes may be missing on one side — if something looks off, update both ${surface} and the seal-review plugin.`);
+      }
+      // open the hub's live page (its process owns it). SEAL_NO_OPEN suppresses the
+      // browser spawn so tests can assert the JSON without launching a browser.
+      if (!process.env.SEAL_NO_OPEN) {
+        const cmd = process.platform === 'darwin' ? ['open', [url]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : ['xdg-open', [url]];
+        try { spawn(cmd[0], cmd[1], { detached: true, stdio: 'ignore' }).unref(); } catch {}
+      }
+      console.error(`↪ Opened in ${surface} — comments on that page save automatically. Ask me here when you want the document changed.`);
+      out({ ok: true, action: 'start', mode: 'hub', url, sidecar: sp, hub_rev: j.rev || null, local_app: !!j.localApp });
+      return { adopted: true };
+    } catch { return failed; }   // handoff threw AFTER a hub was identified — say so honestly
+  } catch { return NO_HUB; }   // no hub answered /healthz — nothing (or a foreign server) on the port
 }
 
 // ---- mutation cores (no argv, no stdout; throw on error) -------------------
@@ -756,8 +875,13 @@ function coreReply(doc, { id, author, body, externalRef }) {
   writeSidecar(sp, r);
   return { cm, sp, r };
 }
+// Status machine: open -> addressed (agent fixed the doc, awaiting human
+// confirmation) -> resolved (human confirms) | open (human reopens). The direct
+// open -> resolved human path (dismiss) stays.
+const COMMENT_STATUSES = ['open', 'addressed', 'resolved'];
 function coreSetStatus(doc, { id, status }) {
   if (!id) throw new Error('id is required');
+  if (!COMMENT_STATUSES.includes(status)) throw new Error(`invalid status '${status}' — expected one of ${COMMENT_STATUSES.join('|')}`);
   const { sp, r } = loadSidecar(doc);
   const cm = findComment(r, id);
   cm.status = status;
@@ -872,6 +996,18 @@ function cmdSetStatus(status) {
   const { cm, r } = coreSetStatus(doc, { id: arg('id'), status });
   const html = regen(doc, r); maybeOpen(html);
   out({ ok: true, action: status === 'resolved' ? 'resolve' : 'reopen', id: cm.id, html });
+}
+// Agent marks a comment addressed after fixing the doc: optional --body note lands
+// on the thread (author 'agent') first, then the status flips to 'addressed' so the
+// human sees "Addressed by agent" and Confirms (resolve) or Reopens.
+function cmdAddress() {
+  const doc = docPath();
+  const id = arg('id');
+  const note = arg('body');
+  if (note) coreReply(doc, { id, author: 'agent', body: note });
+  const { cm, r } = coreSetStatus(doc, { id, status: 'addressed' });
+  const html = regen(doc, r); maybeOpen(html);
+  out({ ok: true, action: 'address', id: cm.id, html });
 }
 function cmdAccept() {
   const doc = docPath();
@@ -2007,6 +2143,9 @@ function cmdServe() {
         } else if (url.pathname === '/api/reopen') {
           const { cm } = coreSetStatus(doc, { id: body.id, status: 'open' }); result = { ok: true, id: cm.id };
           emitEvent({ type: 'reopen', id: cm.id, doc }); autoCommitFire();
+        } else if (url.pathname === '/api/address') {
+          const { cm } = coreSetStatus(doc, { id: body.id, status: 'addressed' }); result = { ok: true, id: cm.id };
+          emitEvent({ type: 'address', id: cm.id, doc, hint: 'agent marked a comment addressed — awaiting human confirmation' }); autoCommitFire();
         } else if (url.pathname === '/api/accept') {
           const { cm } = coreAccept(doc, { id: body.id });
           result = { ok: true, id: cm.id, content_hash: liveHash(doc) };
@@ -2103,11 +2242,12 @@ function cmdStatus() {
   const live = contentHash(md);
   const comments = r.comments.map((cm) => ({ ...cm, anchor_status: resolveAnchor(cm.anchor, md) }));
   const open = comments.filter((cm) => cm.status === 'open');
+  const addressed = comments.filter((cm) => cm.status === 'addressed');
   const unanchored = comments.filter((cm) => cm.anchor && cm.anchor_status !== 'here');
   const summary = {
     ok: true, action: 'status', title: r.document.title, source: r.document.source,
     content_hash: live,
-    comments: { total: comments.length, open: open.length, resolved: comments.length - open.length },
+    comments: { total: comments.length, open: open.length, addressed: addressed.length, resolved: comments.length - open.length - addressed.length },
     unanchored_comments: unanchored.length,
     html: htmlPath(doc),
   };
@@ -2115,7 +2255,7 @@ function cmdStatus() {
   const L = [];
   L.push(`${c('1', '📄 ' + summary.title)}  ${c('2', '(' + summary.source + ')')}`);
   L.push(`   hash ${c('2', SHORT(live))}`);
-  L.push(`   comments: ${c('1', open.length)} open / ${comments.length} total`);
+  L.push(`   comments: ${c('1', open.length)} open${addressed.length ? ` / ${addressed.length} addressed (awaiting confirmation)` : ''} / ${comments.length} total`);
   for (const cm of open) {
     const tag = cm.anchor_status === 'unanchored' ? c('33', '⚠ context changed') : cm.anchor ? c('32', 'anchored') : c('2', 'doc-level');
     L.push(`     ${c('2', cm.id)} [${cm.author}] ${tag}  ${cm.body.replace(/\n/g, ' ').slice(0, 56)}${cm.body.length > 56 ? '…' : ''}`);
@@ -2214,6 +2354,9 @@ const GAL_ICN = {
   search: '<svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4-4"/></svg>',
   sun: '<svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg>',
   moon: '<svg class="icon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>',
+  github: '<svg class="icon" viewBox="0 0 24 24"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.9a3.4 3.4 0 0 0-.9-2.6c3-.3 6.2-1.5 6.2-6.7A5.2 5.2 0 0 0 20 4.8 4.9 4.9 0 0 0 19.9 1S18.7.7 16 2.5a13.4 13.4 0 0 0-7 0C6.3.7 5.1 1 5.1 1A4.9 4.9 0 0 0 5 4.8a5.2 5.2 0 0 0-1.4 3.6c0 5.2 3.2 6.4 6.2 6.7A3.4 3.4 0 0 0 9 17.7V22"/></svg>',
+  file: '<svg class="icon" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>',
+  link: '<svg class="icon" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></svg>',
 };
 function galleryBadge(e) {
   if (e.status === 'approved') return `<span class="badge approved">${GAL_ICN.check}Approved</span>`;
@@ -2281,15 +2424,21 @@ function buildGalleryPage(entries, root, outFile, { bundle = false, serve = fals
     ? entries.filter((e) => e.embed != null).map((e, i) =>
         `<script type="application/json" class="embedded-doc" id="doc-${i}">${JSON.stringify(e.embed).replace(/</g, '\\u003c')}</script>`).join('\n')
     : '';
-  const empty = `<div class="empty">No reviews found under <code>${escapeHtml(root)}</code>.<div class="empty-cta"><span>${app
-    ? 'Click <b>New document</b> above to pick a Markdown file and start a review.'
-    : 'Start one with <code>seal &lt;doc.md&gt;</code> and it shows up here.'}</span></div></div>`;
+  // First-run teaching moment: three cards that ARE the product explanation. A
+  // non-technical user should leave this screen knowing the whole loop.
+  const empty = `<div class="empty"><section class="teach" aria-label="How SealMD works">
+    <div class="teach-card"><div class="teach-n" aria-label="Step 1">1</div><h3 class="teach-title">A document gets written</h3><span>You, or your AI agent, write plain Markdown — a PRD, a spec, a proposal.</span></div>
+    <div class="teach-card"><div class="teach-n" aria-label="Step 2">2</div><h3 class="teach-title">It shows up here</h3><span>${app
+      ? 'Click <b>New document</b> above (or ask your agent to review a doc) and it appears as a card.'
+      : 'Ask your agent to review a doc and it appears as a card.'}</span></div>
+    <div class="teach-card"><div class="teach-n" aria-label="Step 3">3</div><h3 class="teach-title">People review it</h3><span>Comments, suggested edits, and role summaries — saved in a small file right next to the document.</span></div>
+  </section><div class="empty-cta"><span>Nothing here yet — looking in <code>${escapeHtml(root)}</code>. Reload after starting a review.</span></div></div>`;
   const dirName = basename(root) || root;
   return `<!DOCTYPE html><html lang="en" data-theme="dark"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#5266eb">
 <link rel="icon" type="image/svg+xml" href="${FAVICON_HREF}">
-<title>Seal — Documents</title>
+<title>SealMD — Documents</title>
 <script>(function(){var t='dark';try{var m=document.cookie.match(/(?:^|; )seal-theme=(dark|light)/);t=(m&&m[1])||localStorage.getItem('seal-theme')||t;}catch(e){}
 // set via JS, not only the <html> attribute: hosts that re-wrap this page in
 // their own skeleton (claude.ai artifacts) drop attributes on the outer <html>
@@ -2307,8 +2456,6 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
   header.top .row{display:flex;align-items:center;gap:12px;padding:8px 16px;flex-wrap:wrap}
   .logo{display:flex;align-items:center;gap:8px;font-weight:600;font-size:16px;color:var(--ink);letter-spacing:-.01em}
   .seal-mark{display:inline-flex;color:var(--seal)} .seal-mark svg{width:28px;height:22px;display:block}
-  .wschip{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-soft);font-weight:500;background:var(--fill);border:1px solid var(--line);padding:5px 10px;border-radius:var(--r-md);max-width:280px}
-  .wschip .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-mono);font-size:12px}
   .spacer{flex:1}
   .iconbtn{width:34px;height:34px;padding:0;border-radius:var(--r-md);border:1px solid var(--line);background:var(--fill);color:var(--ink-soft);display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
   .iconbtn:hover{background:var(--fill-strong)}
@@ -2322,7 +2469,13 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
   .btn{border:0;border-radius:var(--r-md);padding:8px 13px;font-size:13px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:7px;transition:background var(--t-fast) var(--ease)}
   .btn .icon{width:15px;height:15px}
   .btn.primary{background:var(--seal);color:var(--on-accent)} .btn.primary:hover{background:var(--seal-press)}
+  .btn.ghost{background:var(--fill);color:var(--ink-soft);border:1px solid var(--line-strong)} .btn.ghost:hover{background:var(--fill-strong)}
   .newwrap{position:relative}
+  .newpop input{width:100%;border:1px solid var(--line-strong);border-radius:var(--r-sm);background:var(--input-fill);color:var(--ink);font-size:12.5px;font-family:var(--font-mono);padding:8px 10px;outline:0;margin-bottom:9px}
+  .newpop input:focus{border-color:var(--seal)}
+  .newpop .np-err{font-size:11.5px;color:var(--amber);margin-bottom:9px}
+  .newpop .npchoice{width:100%;justify-content:center}
+  .newpop .np-or{font-size:11px;font-weight:600;letter-spacing:.03em;text-transform:uppercase;color:var(--muted);margin:12px 0 9px;text-align:center}
   .newpop{position:absolute;right:0;top:calc(100% + 8px);min-width:340px;background:var(--paper);border:1px solid var(--line-strong);border-radius:var(--r-md);box-shadow:var(--shadow-pop);padding:14px;z-index:80;text-align:left}
   .np-title{font-size:13px;font-weight:600;margin-bottom:10px}
   .np-row{display:flex;align-items:center;gap:10px;margin-bottom:8px;font-size:12.5px}
@@ -2367,6 +2520,11 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
   .askline.warn{color:var(--amber)}
   .empty{text-align:center;padding:34px;color:var(--muted);font-size:13px;border:1px dashed var(--line-strong);border-radius:var(--r-lg)}
   .empty-cta{margin-top:16px;display:flex;flex-direction:column;align-items:center;gap:8px}
+  .teach{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;text-align:left}
+  .teach-card{flex:1 1 180px;max-width:240px;padding:16px;border:1px solid var(--line);border-radius:var(--r-lg);display:flex;flex-direction:column;gap:6px;font-size:13px}
+  .teach-card .teach-title{margin:0;font-size:13px;font-weight:600;color:var(--ink)}
+  .teach-card span{color:var(--muted);line-height:1.45}
+  .teach-n{width:22px;height:22px;border-radius:50%;background:var(--seal);color:var(--on-accent);display:grid;place-items:center;font-size:12px;font-weight:700}
   .empty-cta span{font-size:12px;color:var(--muted);max-width:52ch}
   .hidden{display:none !important}
   .viewer{position:fixed;inset:0;z-index:100;background:var(--app);display:flex;flex-direction:column}
@@ -2387,8 +2545,8 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
 <header class="top">
   <div class="row">
     <span class="logo"><span class="seal-mark">${SEAL_SVG}</span> Seal</span>
-    <span class="wschip" title="${escapeHtml(root)}"><span class="t">${escapeHtml(dirName)}</span></span>
     <div class="spacer"></div>
+    ${serve ? `<button class="btn ghost" type="button" id="galconnect" title="Connect your sealmd.net account so public share links mint in one click" hidden>${GAL_ICN.link}Connect sealmd.net</button>` : ''}
     <button class="iconbtn" type="button" title="Toggle theme"
       onclick="(function(){var r=document.documentElement;var t=r.getAttribute('data-theme')==='dark'?'light':'dark';r.setAttribute('data-theme',t);try{document.cookie='seal-theme='+t+';path=/;max-age=31536000';localStorage.setItem('seal-theme',t);}catch(e){}})()"><span class="thi thi-moon">${GAL_ICN.moon}</span><span class="thi thi-sun">${GAL_ICN.sun}</span></button>
   </div>
@@ -2396,16 +2554,23 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
 <main>
   <div class="pagehead">
     <div><h1>Documents</h1><div class="sub">${serve
-      ? `Live reviews under <code>${escapeHtml(root)}</code> — a card opens its review server (edits save to the sidecar).`
-      : `Local reviews under <code>${escapeHtml(root)}</code> — refresh with <code>seal gallery</code>.`}</div></div>
+      ? `Live reviews under <code>${escapeHtml(root)}</code> — click a card to open its live review page; comments save to the review file next to the document.`
+      : `Local reviews under <code>${escapeHtml(root)}</code> — a snapshot of what was on disk when this page was built.`}</div></div>
     <div class="spacer"></div>
     <div class="newwrap">
-      <button class="btn primary" type="button" id="newdoc" aria-haspopup="${app ? 'false' : 'true'}" aria-expanded="false">${GAL_ICN.plus}New document</button>
-      ${app ? '' : `<div class="newpop" id="newpop" hidden>
-        <div class="np-title">Start a review on any Markdown file</div>
-        <div class="np-row"><span class="np-k">CLI</span><code>seal your-doc.md</code></div>
-        <div class="np-hint">Then rerun <code>seal gallery</code> and it appears here.</div>
-      </div>`}
+      <button class="btn primary" type="button" id="newdoc" aria-haspopup="true" aria-expanded="false">${GAL_ICN.plus}New document</button>
+      <div class="newpop" id="newpop" hidden>
+        ${app
+          ? `<button class="btn ghost npchoice" type="button" id="newlocal">${GAL_ICN.file}Choose a Markdown file…</button>`
+          : `<div class="np-title">Start a review on a local file</div><div class="np-row"><span class="np-k">CLI</span><code>seal your-doc.md</code></div>`}
+        ${serve
+          ? `<div class="np-or">or open one from GitHub</div>
+             <input id="ghurl" type="url" spellcheck="false" placeholder="https://github.com/owner/repo/blob/main/doc.md">
+             <div class="np-err" id="gherr" hidden></div>
+             <button class="btn primary npchoice" type="button" id="ghgo">${GAL_ICN.github}Open from GitHub</button>
+             <div class="np-hint">Public repos and gists. Saved under this folder, then reviewed locally.</div>`
+          : `<div class="np-hint">Then rerun <code>seal gallery</code> and it appears here.</div>`}
+      </div>
     </div>
   </div>
   ${entries.length ? `<div class="toolrow">${filterStrip}<div class="search">${GAL_ICN.search}<input id="q" type="search" placeholder="Search documents…" autocomplete="off"></div></div>` : ''}
@@ -2436,16 +2601,52 @@ ${bundle ? `<div class="viewer" id="viewer" hidden>
         viewer.hidden = false; document.body.style.overflow='hidden';
       });
     }
-    var nb = document.getElementById('newdoc'), np = document.getElementById('newpop');
-    // Desktop app: "New document" opens a native file picker (main thread inits the
-    // sidecar and reloads) — no CLI, no Claude. Everywhere else it shows how to add one.
+    // New document: one popover with two entry points (matches sealmd.net) —
+    // "Choose a file…" (native picker, desktop app only) and "From GitHub" (URL box
+    // → POST /api/new, works in the app and a plain browser hitting the hub).
     var nativeNew = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.seal;
-    if(nb && nativeNew){
-      nb.addEventListener('click', function(e){ e.stopPropagation(); window.webkit.messageHandlers.seal.postMessage({action:'newReview'}); });
-    } else if(nb && np){
-      nb.addEventListener('click', function(e){ e.stopPropagation(); var show = np.hidden; np.hidden = !show; nb.setAttribute('aria-expanded', String(show)); });
+    var nb = document.getElementById('newdoc'), np = document.getElementById('newpop');
+    if(nb && np){
+      nb.addEventListener('click', function(e){ e.stopPropagation(); var show = np.hidden; np.hidden = !show; nb.setAttribute('aria-expanded', String(show)); if(show){ var f=document.getElementById('ghurl'); if(f) setTimeout(function(){ f.focus(); }, 0); } });
       document.addEventListener('click', function(e){ if(!np.hidden && !np.contains(e.target)){ np.hidden = true; nb.setAttribute('aria-expanded','false'); } });
       document.addEventListener('keydown', function(e){ if(e.key === 'Escape' && !np.hidden){ np.hidden = true; nb.setAttribute('aria-expanded','false'); nb.focus(); } });
+    }
+    var nl = document.getElementById('newlocal');
+    if(nl && nativeNew) nl.addEventListener('click', function(e){ e.stopPropagation(); window.webkit.messageHandlers.seal.postMessage({action:'newReview'}); });
+    var ghurl = document.getElementById('ghurl'), ghgo = document.getElementById('ghgo'), gherr = document.getElementById('gherr');
+    if(ghgo && ghurl){
+      function ghsubmit(){
+        var u = ghurl.value.trim(); if(!u) return;
+        gherr.hidden = true; ghgo.disabled = true; var lbl = ghgo.textContent; ghgo.textContent = 'Opening…';
+        function fail(msg){ gherr.textContent = msg; gherr.hidden = false; ghgo.disabled = false; ghgo.textContent = lbl; }
+        fetch('/api/new', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ url: u }) })
+          .then(function(r){ return r.json().catch(function(){ return { ok:false, error:'unexpected response from SealMD — try again' }; }); })
+          .then(function(j){ if(j && j.ok){ location.reload(); } else { fail((j && j.error) || "Couldn't open that link — check the URL and try again"); } })
+          .catch(function(){ fail("Couldn't reach SealMD — make sure it's still running, then try again."); });
+      }
+      ghgo.addEventListener('click', function(e){ e.stopPropagation(); ghsubmit(); });
+      ghurl.addEventListener('keydown', function(e){ if(e.key === 'Enter'){ e.preventDefault(); ghsubmit(); } });
+    }
+    // One-click sealmd.net connect: mint a nonce, open the hosted sign-in tab, poll
+    // until the token lands. After this, per-doc "Get public link" needs no login.
+    var gc = document.getElementById('galconnect');
+    if(gc){
+      fetch('/api/connect/status').then(function(r){ return r.json(); }).then(function(s){ if(s && s.connected){ gc.textContent = 'sealmd.net ✓'; gc.disabled = true; } gc.hidden = false; }).catch(function(){ gc.hidden = false; });
+      gc.addEventListener('click', function(){
+        var orig = gc.textContent; gc.disabled = true; gc.textContent = 'Opening sign-in…';
+        fetch('/api/connect/start', { method:'POST', headers:{'content-type':'application/json'}, body:'{}' })
+          .then(function(r){ return r.json(); })
+          .then(function(s){
+            if(!s || !s.ok){ gc.textContent = orig; gc.disabled = false; return; }
+            window.open(s.url, '_blank', 'noopener');
+            gc.textContent = 'Waiting for sign-in…';
+            var t0 = Date.now();
+            var iv = setInterval(function(){
+              if(Date.now() - t0 > 5*60*1000){ clearInterval(iv); gc.textContent = orig; gc.disabled = false; return; }
+              fetch('/api/connect/status').then(function(r){ return r.json(); }).then(function(st){ if(st && st.connected){ clearInterval(iv); gc.textContent = 'sealmd.net ✓'; } }).catch(function(){});
+            }, 2000);
+          }).catch(function(){ gc.textContent = orig; gc.disabled = false; });
+      });
     }
     var q = document.getElementById('q');
     var seg = document.getElementById('galfilter');
@@ -2516,6 +2717,10 @@ function githubRawUrl(input) {
 function cmdGalleryServe(root) {
   let port = parseInt(arg('port') || '4400', 10);
   const kids = new Map();   // sidecar path → { child, url, starting }
+  // Browser-connect handshake (same design as the doc-serve server): a single-use
+  // nonce minted by /api/connect/start, burned by the cross-origin /api/connect POST
+  // the sealmd.net tokens page makes. Connect once at the hub → every doc can share.
+  let hubPendingConnect = null;
   function ensureServe(e) {
     const k = kids.get(e.sidecar);
     if (k && k.child.exitCode == null) return k.starting;
@@ -2546,6 +2751,20 @@ function cmdGalleryServe(root) {
     kids.set(e.sidecar, rec);
     return rec.starting;
   }
+  // After /api/new inits a doc, find its gallery entry (match on realpath'd doc
+  // path) and start/reuse its live server, so the response can hand the caller a
+  // ready url. Returns null if the entry can't be found or served — the caller
+  // then returns ok:true without a url and the client falls back to self-serving.
+  async function hubServeUrl(docFile) {
+    try {
+      let rp; try { rp = realpathSync(docFile); } catch { rp = resolve(docFile); }
+      const entry = scanGalleryEntries(root).find((e) => {
+        try { return realpathSync(e.doc) === rp; } catch { return resolve(e.doc) === rp; }
+      });
+      if (!entry) return null;
+      return await ensureServe(entry);
+    } catch { return null; }
+  }
   // Same boundary story as cmdServe: loopback bind is not auth. Reject foreign
   // Host (DNS rebinding would let a web page read the doc index) and cross-site
   // Origin/Sec-Fetch (a drive-by page hitting /open/N would spawn serve children).
@@ -2553,13 +2772,57 @@ function cmdGalleryServe(root) {
   const server = createServer(async (req, res) => {
     try {
       if (!GAL_LOOPBACK.has((req.headers.host || '').replace(/:\d+$/, ''))) { res.writeHead(403).end('forbidden host'); return; }
+      const url = new URL(req.url, 'http://127.0.0.1');
+      // /api/connect is the ONE deliberately cross-origin route: the sealmd.net tokens
+      // page POSTs the freshly-minted token straight to this loopback hub. It runs
+      // BEFORE the same-origin gate; its auth is the single-use nonce from
+      // /api/connect/start (10-min expiry) and an Origin that is exactly the hosted base.
+      if (url.pathname === '/api/connect' && (req.method === 'OPTIONS' || req.method === 'POST')) {
+        const allowed = new URL(process.env.SEAL_API_BASE || 'https://www.sealmd.net').origin;
+        const cors = { 'access-control-allow-origin': allowed, vary: 'Origin' };
+        const Jc = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json', ...cors }); res.end(JSON.stringify(obj)); };
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, { ...cors, 'access-control-allow-methods': 'POST', 'access-control-allow-headers': 'content-type', 'access-control-allow-private-network': 'true', 'access-control-max-age': '600' });
+          return res.end();
+        }
+        if ((req.headers.origin || '') !== allowed) return Jc(403, { ok: false, error: 'origin not allowed' });
+        const b = await readBody(req);
+        const pend = hubPendingConnect; hubPendingConnect = null; // single-use: any attempt burns it
+        if (!pend || String(b.state || '') !== pend.nonce || Date.now() > pend.exp) {
+          return Jc(403, { ok: false, error: 'connect request expired or unknown — click Connect again' });
+        }
+        const tok = String(b.token || '').trim();
+        if (!/^[\x21-\x7e]{20,300}$/.test(tok)) return Jc(400, { ok: false, error: 'that does not look like a token' });
+        storeToken(tok);
+        return Jc(200, { ok: true });
+      }
       const o = req.headers.origin;
       if (o) { let ok = false; try { ok = GAL_LOOPBACK.has(new URL(o).hostname); } catch {} if (!ok) { res.writeHead(403).end('forbidden origin'); return; } }
       if ((req.headers['sec-fetch-site'] || '') === 'cross-site') { res.writeHead(403).end('forbidden'); return; }
-      const url = new URL(req.url, 'http://127.0.0.1');
-      // /api/new is the one POST the hub accepts (create a review); everything else
-      // is GET (gallery + /open redirects). Let that POST through before the guard.
-      if (req.method !== 'GET' && url.pathname !== '/api/new') { res.writeHead(405).end(); return; }
+      // POSTs the hub accepts: create a review (/api/new) + browser-connect handshake.
+      // Everything else is GET (gallery + /open redirects).
+      if (req.method !== 'GET' && !['/api/new', '/api/connect/start', '/api/connect/token'].includes(url.pathname)) { res.writeHead(405).end(); return; }
+      // browser-connect: mint the single-use nonce + hand back the hosted connect URL
+      if (req.method === 'POST' && url.pathname === '/api/connect/start') {
+        hubPendingConnect = { nonce: randomBytes(24).toString('base64url'), exp: Date.now() + 10 * 60 * 1000 };
+        const base = (process.env.SEAL_API_BASE || 'https://www.sealmd.net').replace(/\/$/, '');
+        // req.headers.host is loopback-validated above — it's the callback the hosted page POSTs to
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, url: base + '/settings/tokens?connect=' + encodeURIComponent(req.headers.host) + '&state=' + hubPendingConnect.nonce }));
+        return;
+      }
+      // paste fallback (same-origin, gated by the loopback/origin checks above)
+      if (req.method === 'POST' && url.pathname === '/api/connect/token') {
+        const b = await readBody(req);
+        const tok = String(b.token || '').trim();
+        if (!/^[\x21-\x7e]{20,300}$/.test(tok)) { res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: false, error: 'that does not look like a token' })); return; }
+        storeToken(tok);
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/connect/status') {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, connected: !!(process.env.SEAL_API_TOKEN || storedToken()) }));
+        return;
+      }
       // identity marker so the desktop app can tell "the seal hub" from any
       // random dev server squatting the port before adopting it
       if (url.pathname === '/healthz') {
@@ -2569,6 +2832,10 @@ function cmdGalleryServe(root) {
         const ai = !!(process.env.SEAL_AI_KEY || process.env.ANTHROPIC_API_KEY);
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
           app: 'sealmd-hub', root, ai,
+          // rev lets an adopting `start` detect a hub running different code (the
+          // stale-bundled-CLI incident); localApp tells it the hub belongs to the
+          // desktop app, so user-facing wording can say "SealMD app", not jargon.
+          rev: cliRev(), localApp: process.env.SEAL_LOCAL_APP === '1',
           aiModel: ai ? (process.env.SEAL_AI_MODEL || (process.env.ANTHROPIC_API_KEY ? 'claude-opus-4-8' : 'openrouter/free')) : null,
           aiBase: ai ? (process.env.SEAL_AI_KEY ? (process.env.SEAL_AI_BASE_URL || 'https://openrouter.ai/api/v1') : 'https://api.anthropic.com') : null,
         }));
@@ -2605,27 +2872,34 @@ function cmdGalleryServe(root) {
             const sp = sidecarPath(dest);
             if (!existsSync(sp)) initSidecar(dest, {});
             emitEvent({ type: 'review_created', doc: dest, source: gh.raw });
-            return send(200, { ok: true, sidecar: sp, doc: dest });
+            // hand back the live url too (adopters open it directly); ok:true stays
+            // present with or without url so the Mac app's ok===true check is unaffected.
+            const u = await hubServeUrl(dest);
+            return send(200, u ? { ok: true, sidecar: sp, doc: dest, url: u } : { ok: true, sidecar: sp, doc: dest });
           } catch (e) { return send(500, { ok: false, error: String(e.message || e).slice(0, 200) }); }
         }
         const p = resolve(String(b.path || ''));
         if (!/\.(md|markdown)$/i.test(p)) return send(400, { ok: false, error: 'pick a Markdown (.md) file' });
-        if (!(resolve(p) + '/').startsWith(resolve(root).replace(/\/?$/, '/'))) return send(400, { ok: false, error: 'file must be inside this workspace folder' });
         let st; try { st = statSync(p); } catch { return send(404, { ok: false, error: 'file not found' }); }
         if (!st.isFile()) return send(400, { ok: false, error: 'not a file' });
-        // resolve symlinks and re-check inside root — a link under root pointing at
-        // e.g. /etc/passwd passes the textual check but would read outside (mirrors
-        // serveDocAsset's realpathSync hardening).
+        // Containment is checked on realpaths ONLY (below) — a textual pre-check here
+        // would reject valid paths whenever root sits under a symlinked component
+        // (macOS /var → /private/var: `start` POSTs the realpath'd doc) while adding
+        // no security: a symlink under root escaping outside passes textual anyway.
+        // (mirrors serveDocAsset's realpathSync hardening).
         let real; try { real = realpathSync(p); } catch { return send(404, { ok: false, error: 'file not found' }); }
         // realpath the root too: otherwise a root under a symlinked component (macOS
         // /tmp → /private/tmp, a symlinked Documents) would reject every valid file.
         let realRoot; try { realRoot = realpathSync(resolve(root)); } catch { realRoot = resolve(root); }
-        if (!(real + '/').startsWith(realRoot.replace(/\/?$/, '/'))) return send(400, { ok: false, error: 'file must be inside this workspace folder' });
+        if (!underRoot(real, realRoot)) return send(400, { ok: false, error: 'file must be inside this workspace folder' });
         try {
           const sp = sidecarPath(p);
           if (!existsSync(sp)) initSidecar(p, {});
           emitEvent({ type: 'review_created', doc: p });
-          return send(200, { ok: true, sidecar: sp });
+          // include the live url for adopters; ok:true is present regardless so the
+          // Mac app (which only checks ok===true) is backward compatible.
+          const u = await hubServeUrl(p);
+          return send(200, u ? { ok: true, sidecar: sp, url: u } : { ok: true, sidecar: sp });
         } catch (e) { return send(500, { ok: false, error: String(e.message || e) }); }
       }
       const m = url.pathname.match(/^\/open\/(\d+)$/);
@@ -2640,7 +2914,8 @@ function cmdGalleryServe(root) {
       }
       res.writeHead(404).end();
     } catch (err) {
-      res.writeHead(502, { 'content-type': 'text/plain' }).end('could not start the review server: ' + String(err.message || err));
+      console.error(err);
+      res.writeHead(502, { 'content-type': 'text/plain' }).end('SealMD couldn\'t open that review — reload this page to try again.');
     }
   });
   const shutdown = () => { for (const { child } of kids.values()) { try { child.kill(); } catch {} } process.exit(0); };
@@ -2664,7 +2939,7 @@ function cmdGalleryServe(root) {
     const u = `http://127.0.0.1:${port}/`;
     console.error(`seal gallery — live hub at ${u}  (loopback only; Ctrl-C stops it and every review it opened)`);
     out({ ok: true, action: 'gallery', mode: 'serve', url: u, root });
-    if (flag('open')) {
+    if (flag('open') && !process.env.SEAL_NO_OPEN) {
       const cmd = process.platform === 'darwin' ? ['open', [u]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', u]] : ['xdg-open', [u]];
       try { spawn(cmd[0], cmd[1], { detached: true, stdio: 'ignore' }).unref(); } catch {}
     }
@@ -2716,6 +2991,7 @@ Everyday:
   reply     --id ID --body B [--author A]
   accept    apply a suggestion into the doc   --id ID
   resolve   --id ID   (alias: dismiss)      reopen --id ID
+  address   --id ID [--body NOTE]   agent marks a comment addressed (awaiting human confirmation)
   status    comments + anchors      [--json]
   gallery   one page listing every review under a directory  [dir] [--out f.html] [--open]
             --serve runs a live hub: each card starts/reuses that doc's live
@@ -2770,7 +3046,7 @@ const RENDER_B = ['no-render', 'open'];
 const SERVE_OPTS = { value: ['port', 'notify-cmd', 'pull-interval', ...NOTIFY_OPTS, ...RENDER_V], bool: ['open', 'auto-commit'] };
 const COMMAND_FLAGS = {
   init: { value: ['title', 'owner', 'notify', ...NOTIFY_OPTS, ...RENDER_V], bool: ['force', ...RENDER_B] },
-  start: { value: ['title', 'owner', 'notify', ...SERVE_OPTS.value], bool: ['force', ...SERVE_OPTS.bool] },
+  start: { value: ['title', 'owner', 'notify', ...SERVE_OPTS.value], bool: ['force', 'no-hub', ...SERVE_OPTS.bool] },
   serve: SERVE_OPTS,
   status: { value: [], bool: ['json'] },
   comment: { value: ['author', 'body', 'anchor', 'suggest', 'mention', ...RENDER_V], bool: RENDER_B },
@@ -2778,6 +3054,7 @@ const COMMAND_FLAGS = {
   resolve: { value: ['id', ...RENDER_V], bool: RENDER_B },
   dismiss: { value: ['id', ...RENDER_V], bool: RENDER_B },
   reopen: { value: ['id', ...RENDER_V], bool: RENDER_B },
+  address: { value: ['id', 'body', ...RENDER_V], bool: RENDER_B },
   accept: { value: ['id', ...RENDER_V], bool: RENDER_B },
   render: { value: RENDER_V, bool: RENDER_B },
   gallery: { value: ['out', 'port', 'hub-port'], bool: ['open', 'bundle', 'serve', 'live-links'] },
@@ -2825,20 +3102,21 @@ function validateFlags(cmd) {
   }
 }
 
-function run() {
+async function run() {
   const cmd0 = process.argv[2];
   // `seal <doc.md>` (bare path) is shorthand for `start`.
   const cmd = (cmd0 && /\.md$/i.test(cmd0) && !cmd0.startsWith('-')) ? 'start' : cmd0;
   validateFlags(cmd);
   try {
     switch (cmd) {
-      case 'start': cmdStart(); break;
+      case 'start': await cmdStart(); break;
       case 'init': cmdInit(); break;
       case 'status': cmdStatus(); break;
       case 'comment': cmdComment(); break;
       case 'reply': cmdReply(); break;
       case 'resolve': case 'dismiss': cmdSetStatus('resolved'); break;
       case 'reopen': cmdSetStatus('open'); break;
+      case 'address': cmdAddress(); break;
       case 'accept': cmdAccept(); break;
       case 'render': cmdRender(); break;
       case 'gallery': cmdGallery(); break;

@@ -134,6 +134,10 @@ test('gallery on an empty directory renders the empty state', () => {
     const g = runSeal(['gallery', emptyDir], { cwd: ws.dir });
     assert.equal(g.code, 0, g.stderr);
     assert.equal(g.json.docs, 0);
-    assert.match(readFileSync(join(emptyDir, 'gallery.review.html'), 'utf8'), /No reviews found/);
+    const html = readFileSync(join(emptyDir, 'gallery.review.html'), 'utf8');
+    // teaching empty state: the three-step loop + which folder is being watched
+    assert.match(html, /Nothing here yet/);
+    assert.match(html, /A document gets written/);
+    assert.match(html, /People review it/);
   } finally { ws.cleanup(); }
 });
