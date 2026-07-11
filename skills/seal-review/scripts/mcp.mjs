@@ -139,7 +139,7 @@ const TOOLS = [
   },
   {
     name: 'seal_get_feedback',
-    description: 'The OPEN human feedback (comments + suggested edits with proposed_text) on a document, so the agent can revise.',
+    description: 'The OPEN human feedback (comments + suggested edits with proposed_text) on a document, so the agent can revise. Comments already marked addressed are excluded — do not re-fix them.',
     inputSchema: { type: 'object', properties: DOC_PROP, required: ['doc'] },
     run: (a) => feedback(docPath(a)),
   },
@@ -171,15 +171,16 @@ const TOOLS = [
   },
   {
     name: 'seal_mark_addressed',
-    description: 'Resolve (or reopen) a comment thread the agent has addressed. Archives, never deletes.',
+    description: 'Mark a comment thread addressed after fixing the doc (default) — the human then Confirms (resolves) or Reopens it on the review page. action "resolve" closes it outright; "reopen" reverses. Archives, never deletes.',
     inputSchema: {
       type: 'object',
-      properties: { ...DOC_PROP, comment_id: { type: 'string' }, action: { type: 'string', enum: ['resolve', 'reopen'] } },
+      properties: { ...DOC_PROP, comment_id: { type: 'string' }, action: { type: 'string', enum: ['addressed', 'resolve', 'reopen'] } },
       required: ['doc', 'comment_id'],
     },
     run: (a) => {
-      const r = cli([a.action === 'reopen' ? 'reopen' : 'resolve', '--in', docPath(a), '--id', a.comment_id]);
-      return { status: a.action === 'reopen' ? 'open' : 'resolved', ok: r.ok };
+      const action = a.action === 'resolve' || a.action === 'reopen' ? a.action : 'address';
+      const r = cli([action, '--in', docPath(a), '--id', a.comment_id]);
+      return { status: action === 'reopen' ? 'open' : action === 'resolve' ? 'resolved' : 'addressed', ok: r.ok };
     },
   },
 ];

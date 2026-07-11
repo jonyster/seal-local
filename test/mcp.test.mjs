@@ -75,11 +75,22 @@ test('mcp server: full agent loop over stdio', async () => {
 
     const rep = await call('seal_reply', { doc: 'spec.md', body: 'addressed in latest revision', reply_to: cid });
     assert.ok(rep.ok);
+    // default action = 'addressed': the agent hands the thread back for human confirmation
     const done = await call('seal_mark_addressed', { doc: 'spec.md', comment_id: cid });
-    assert.equal(done.status, 'resolved');
+    assert.equal(done.status, 'addressed');
 
+    // addressed comments leave the agent's feedback feed — no re-fixing
     const fbAfter = await call('seal_get_feedback', { doc: 'spec.md' });
     assert.equal(fbAfter.open_comments.length, 0);
+
+    // explicit escape hatch: action 'resolve' closes the thread outright
+    const closed = await call('seal_mark_addressed', { doc: 'spec.md', comment_id: cid, action: 'resolve' });
+    assert.equal(closed.status, 'resolved');
+    // and 'reopen' puts it back in front of the agent
+    const reopened = await call('seal_mark_addressed', { doc: 'spec.md', comment_id: cid, action: 'reopen' });
+    assert.equal(reopened.status, 'open');
+    const fbReopened = await call('seal_get_feedback', { doc: 'spec.md' });
+    assert.equal(fbReopened.open_comments.length, 1);
 
     const feed3 = await call('seal_feed', { doc: 'spec.md', if_none_match: feed1.etag });
     assert.equal(feed3.unchanged ?? false, false, 'etag must change after activity');
