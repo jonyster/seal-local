@@ -3309,5 +3309,13 @@ async function run() {
   } catch (e) { die(String(e.message || e)); }
 }
 
-const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+let invokedDirectly = false;
+try {
+  invokedDirectly = !!process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+} catch {
+  // A `bun build --compile` standalone binary: process.argv[1] is a virtual
+  // /$bunfs path with no real inode, so realpathSync throws. In that build seal
+  // IS the entrypoint, so run directly.
+  invokedDirectly = import.meta.url.includes('/$bunfs/') || typeof Bun !== 'undefined';
+}
 if (invokedDirectly) run();
