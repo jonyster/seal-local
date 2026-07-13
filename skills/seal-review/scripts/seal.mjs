@@ -24,6 +24,7 @@
 //   reply    --in doc.md --id ID [--author A] --body B
 //   resolve  --in doc.md --id ID                  mark a comment resolved
 //   reopen   --in doc.md --id ID                  reopen a resolved comment
+//   address  --in doc.md --id ID [--body note]    agent marks a comment addressed (awaiting human confirm)
 //   render   --in doc.md [--out f.html] [--summary s.json] [--open]
 //   hash     --in doc.md                          print bare-hex content hash
 //   doctor   --in doc.md [--json]                 validate the sidecar (read-only)
@@ -41,7 +42,7 @@ import { gzipSync } from 'node:zlib';
 import { randomBytes, createHash } from 'node:crypto';
 import { dirname, basename, relative, resolve, extname, sep, join } from 'node:path';
 import { normalizeMarkdown, contentHash } from './anchor.mjs';
-import { renderReviewPage, deriveSummary, markdownBlocks, escapeHtml, minCss, decodeEntities, THEME_CSS, SEAL_SVG, FAVICON_HREF } from './render-core.mjs';
+import { renderReviewPage, deriveSummary, markdownBlocks, blockInfos, seenDelta, escapeHtml, minCss, decodeEntities, THEME_CSS, SEAL_SVG, FAVICON_HREF } from './render-core.mjs';
 import { resolveMentions, notifyEnabled, dispatch as notifyDispatch, makeDigest, resolvePerson,
   sendSlack, sendTeams, sendEmail, sendEmailRich, formatEvent, extractPeople } from './notify.mjs';
 
@@ -300,10 +301,35 @@ function upsertSummaryRole(doc, roleObj) {
   return sp;
 }
 
+// ---- AI pre-review findings (persisted in <doc>.seal.prereview.json) -------
+// Structured role-rubric findings the agent writes BEFORE humans read: gaps,
+// undefined terms, unresolved TODOs, contradictions — filtered through one
+// reviewer role's lens. Same storage shape as summaries: { roles: [...] }.
+function prereviewFilePath(doc) { return doc.replace(/\.md$/i, '') + '.seal.prereview.json'; }
+function readPrereviewRoles(doc) {
+  const pp = prereviewFilePath(doc);
+  if (!existsSync(pp)) return [];
+  try {
+    const j = JSON.parse(readFileSync(pp, 'utf8'));
+    if (Array.isArray(j.roles)) return j.roles;
+  } catch {}
+  return [];
+}
+function upsertPrereviewRole(doc, roleObj) {
+  const pp = prereviewFilePath(doc);
+  let roles = readPrereviewRoles(doc);
+  const i = roles.findIndex((r) => (r.role || '').toLowerCase() === (roleObj.role || '').toLowerCase());
+  if (i >= 0) roles[i] = roleObj; else roles.push(roleObj);
+  const tmp = pp + '.tmp';
+  writeFileSync(tmp, JSON.stringify({ roles }, null, 2));
+  renameSync(tmp, pp);
+  return pp;
+}
+
 // ---- canonical serializers (fixed key order per kind => stable diffs) ------
 const KEY_ORDER = {
   document: ['kind', 'seal_schema_version', 'normalization_version', 'source', 'title', 'owner', 'notify', 'created_at'],
-  state: ['kind', 'status', 'content_hash', 'updated_at'],
+  state: ['kind', 'status', 'content_hash', 'seen', 'updated_at'],
   comment: ['kind', 'id', 'author', 'anchor', 'suggestion', 'accepted', 'mentions', 'body', 'status', 'content_hash', 'created_at', 'thread', 'origin', 'external_ref'],
 };
 function canon(kind, obj) {
@@ -469,6 +495,23 @@ function buildPage(doc, r, { mode = 'static', token = '' } = {}) {
   const genericSummary = !roles.length;
   if (genericSummary) roles = [{ role: 'General', ...deriveSummary(md, wordCount) }];
   const comments = r.comments.map((cm) => ({ ...cm, anchor_status: resolveAnchor(cm.anchor, md) }));
+  // Re-review delta ("what changed since I last looked"): seen markers live on the
+  // sidecar state record as { viewer: { content_hash, block_ids, at } }. A static
+  // render bakes the --as viewer's delta into the page; serve ships the marker map
+  // and the page resolves the viewer client-side (its localStorage identity — the
+  // same one /api/comment attributes authors with).
+  const infos = blockInfos(md);
+  const ids = infos.map((b) => b.id);
+  const seenMap = (r.state && r.state.seen) || {};
+  let seen = null;
+  if (mode !== 'serve') {
+    const asViewer = (arg('as') || '').trim();
+    const marker = asViewer ? seenMap[asViewer] : null;
+    // marker.blocks ([{id,text,type}]) on new markers → similarity pairing; older markers
+    // carry only block_ids, so seenDelta falls back to the ordinal heuristic for them.
+    if (marker) seen = { viewer: asViewer, ...seenDelta(infos, marker.blocks || marker.block_ids), at: marker.at };
+  }
+  const seenBoot = mode === 'serve' ? { ids, infos, viewers: seenMap } : null;
   let srcUrl = null;
   try { srcUrl = pathToFileURL(realpathSync(doc)).href; } catch {}
   // Canonical reviewer-role taxonomy — identical to ai/summary.mjs REVIEWER_ROLES /
@@ -504,9 +547,10 @@ function buildPage(doc, r, { mode = 'static', token = '' } = {}) {
   return renderReviewPage({
     title: r.document.title, owner: r.document.owner || null, srcName: r.document.source, srcUrl, docPath: doc, enginePath: ENGINE,
     roles, curatedRoles, reviewerRole: (roles[0] && roles[0].role) || 'General',
+    prereviews: readPrereviewRoles(doc),
     people, canCommit: git.inRepo, gitRemote: git.remote, autoCommit: AUTO_COMMIT, dirty: gitDirty(doc, git), unshared: unsharedComments(doc, git), changes: docChanges(doc),
     canPR: git.inRepo && !!git.remote && ghReady(),
-    mdRaw: md, contentHash: ch, wordCount, comments, mode, token, generic: genericSummary,
+    mdRaw: md, contentHash: ch, wordCount, comments, mode, token, generic: genericSummary, seen, seenBoot,
     // SEAL_LOCAL_APP=1 (set by the Mac app): hide the sealmd.net sign-in/publish
     // paths — the desktop app is standalone, no account needed.
     localApp: process.env.SEAL_LOCAL_APP === '1',
@@ -520,6 +564,7 @@ function gitDirty(doc, git) {
   if (!git || !git.inRepo) return false;
   try {
     const files = [doc, sidecarPath(doc)]; const sj = summaryFilePath(doc); if (existsSync(sj)) files.push(sj);
+    const pj = prereviewFilePath(doc); if (existsSync(pj)) files.push(pj);
     const rel = files.map((f) => { try { return relative(git.root, realpathSync(f)); } catch { return f; } });
     const st = execFileSync('git', ['status', '--porcelain', '--', ...rel], { cwd: git.root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
     return st.trim().length > 0;
@@ -572,6 +617,7 @@ function makeBundle(doc) {
   writeFileSync(htmlFile, buildPage(doc, r, { mode: 'static' }), 'utf8');
   const parts = [htmlFile, doc, sidecarPath(doc)];
   const sj = summaryFilePath(doc); if (existsSync(sj)) parts.push(sj);
+  const pj = prereviewFilePath(doc); if (existsSync(pj)) parts.push(pj);
   const files = parts.filter((f) => existsSync(f));
   const dir = dirname(realpathSync(doc));
   const base = basename(doc).replace(/\.md$/i, '');
@@ -888,6 +934,21 @@ function coreSetStatus(doc, { id, status }) {
   writeSidecar(sp, r);
   return { cm, sp, r };
 }
+// Record a "seen" marker for a viewer: the block ids of the doc as it stands now.
+// Powers the re-review delta — the next render highlights blocks whose id is NOT
+// in the viewer's marker ("N blocks changed since your last review").
+function coreSeen(doc, { viewer }) {
+  const who = String(viewer || '').trim();
+  if (!who) throw new Error('viewer is required');
+  const { sp, r } = loadSidecar(doc);
+  const md = normalizeMarkdown(readDoc(doc));
+  const infos = blockInfos(md);
+  // block_ids kept for backward compatibility (older readers); blocks carries the
+  // text+type the re-review delta pairs on (seenDelta / hosted computeSeenDelta parity).
+  r.state.seen = { ...(r.state.seen || {}), [who]: { content_hash: contentHash(md), block_ids: infos.map((b) => b.id), blocks: infos, at: nowISO() } };
+  writeSidecar(sp, r);
+  return { sp, r, viewer: who, blocks: infos.length };
+}
 // Phase-2 style preservation: make an inserted snippet adopt the document's own
 // Markdown style before it is spliced in, so an accepted suggestion can't smuggle
 // foreign formatting (e.g. `*` bullets into a `-` doc, or `~~~` fences into a ```
@@ -1014,6 +1075,14 @@ function cmdAccept() {
   const { cm, r } = coreAccept(doc, { id: arg('id') });
   const html = regen(doc, r); maybeOpen(html);
   out({ ok: true, action: 'accept', id: cm.id, content_hash: liveHash(doc), html });
+}
+// `seal seen --as "Name"` — the explicit "Mark as reviewed": records which blocks
+// this viewer has seen, so the next open highlights what changed since.
+function cmdSeen() {
+  const doc = docPath();
+  const { r, viewer, blocks } = coreSeen(doc, { viewer: arg('as') });
+  const html = regen(doc, r); maybeOpen(html);
+  out({ ok: true, action: 'seen', viewer, blocks, html });
 }
 function cmdRender() {
   const doc = docPath();
@@ -1408,6 +1477,7 @@ function coreCommit(doc, { message, push, resetBaseline } = {}) {
   if (!existsSync(sp)) throw new Error('no review file — run init first');
   const files = [doc, sp];
   const sj = summaryFilePath(doc); if (existsSync(sj)) files.push(sj);
+  const pj = prereviewFilePath(doc); if (existsSync(pj)) files.push(pj);
   const rel = files.map((f) => { try { return relative(git.root, realpathSync(f)); } catch { return f; } });
   const G = (args) => execFileSync('git', args, { cwd: git.root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   G(['add', '--', ...rel]);
@@ -1770,17 +1840,40 @@ function cmdPending() {
   const doc = docPath();
   const rp = requestsPath(doc);
   const roles = readSummaryRoles(doc);
+  const preRoles = readPrereviewRoles(doc);
   const pending = []; const seen = new Set();
+  const pendingPre = [];
+  // Pre-review lines are aggregated (not first-seen-wins) so a later regenerate line for a
+  // role that also has an earlier plain request still carries its regenerate flag.
+  const preReq = new Map(); // role(lower) -> { role, regenerate }
   if (existsSync(rp)) {
     for (const line of readFileSync(rp, 'utf8').split('\n')) {
       if (!line.trim()) continue;
       let q; try { q = JSON.parse(line); } catch { continue; }
       const role = (q.role || '').trim(); if (!role) continue;
-      const k = role.toLowerCase(); if (seen.has(k)) continue; seen.add(k);
+      const k = role.toLowerCase();
+      // pre-review requests carry kind:'prereview'; plain lines stay summary
+      // requests, so the existing `pending` shape is untouched.
+      if (q.kind === 'prereview') {
+        const prev = preReq.get(k);
+        preReq.set(k, { role: prev ? prev.role : role, regenerate: (prev && prev.regenerate) || !!q.regenerate });
+        continue;
+      }
+      if (seen.has(k)) continue; seen.add(k);
       if (!findRole(roles, role)) pending.push(role);     // not yet generated (fuzzy)
     }
+    // A pre-review role is pending when it has no findings yet, OR a regenerate was asked
+    // and the stored findings are still stale (source_hash != the live doc) — so a missed
+    // live prereview_request event can't strand a regenerate. Once the agent regenerates
+    // (findings re-pinned to the live hash), the role drops out, so a persisted
+    // regenerate line never keeps the role perpetually pending.
+    const live = liveHash(doc);
+    for (const { role, regenerate } of preReq.values()) {
+      const existing = findRole(preRoles, role);
+      if (!existing || (regenerate && existing.source_hash !== live)) pendingPre.push(role);
+    }
   }
-  out({ ok: true, action: 'pending', pending, doc });
+  out({ ok: true, action: 'pending', pending, pending_prereviews: pendingPre, doc });
 }
 
 // Write/replace a role-tailored summary into <doc>.seal.summary.json. The AI
@@ -1805,6 +1898,46 @@ function cmdSummary() {
   // re-render so the static page reflects the new role too
   let html = null; try { const { r } = loadSidecar(doc); html = regen(doc, r); } catch {}
   out({ ok: true, action: 'summary', role, file: sp, html });
+}
+
+// Write/replace AI pre-review findings for a role into <doc>.seal.prereview.json.
+// The agent calls this in response to a `prereview_request` event (or proactively).
+// Validation is fail-loud: unknown severity or a missing title aborts; findings
+// are capped at PREREVIEW_MAX; a src that names no real block is dropped so the
+// panel never renders a broken jump target.
+const PREREVIEW_SEVERITIES = ['blocker', 'warn', 'note'];
+const PREREVIEW_MAX = 12;
+function shapePrereviewFindings(body, doc) {
+  const list = Array.isArray(body) ? body : Array.isArray(body && body.findings) ? body.findings : null;
+  if (!list) throw new Error('pre-review JSON must be {"findings":[{severity,title,detail,src?}]}');
+  const ids = new Set(markdownBlocks(readDoc(doc)).map((b) => b.blk));
+  const out = [];
+  for (const f of list) {
+    if (!f || typeof f !== 'object') throw new Error('each finding must be an object {severity,title,detail,src?}');
+    const severity = String(f.severity || '').trim().toLowerCase();
+    if (!PREREVIEW_SEVERITIES.includes(severity)) throw new Error(`finding severity must be one of ${PREREVIEW_SEVERITIES.join('/')} — got "${f.severity}"`);
+    const title = String(f.title || '').trim();
+    if (!title) throw new Error('each finding needs a non-empty title');
+    const finding = { severity, title, detail: String(f.detail || '').trim() };
+    const src = String(f.src || '').trim();
+    if (src && ids.has(src)) finding.src = src;
+    out.push(finding);
+  }
+  return out.slice(0, PREREVIEW_MAX);
+}
+function cmdPrereview() {
+  const doc = docPath();
+  const role = arg('role'); if (!role) die('--role "<label>" is required');
+  let raw = arg('json');
+  if (!raw && arg('file')) raw = readFileSync(arg('file'), 'utf8');
+  if (!raw && !process.stdin.isTTY) { try { raw = readFileSync(0, 'utf8'); } catch {} }
+  if (!raw) die('provide the findings as --file <json>, --json "<...>", or on stdin');
+  let body; try { body = JSON.parse(raw); } catch (e) { die(`pre-review JSON invalid: ${e.message}`); }
+  let findings; try { findings = shapePrereviewFindings(body, doc); } catch (e) { die(String(e.message || e)); }
+  const roleObj = { role, findings, source_hash: liveHash(doc) };
+  const pp = upsertPrereviewRole(doc, roleObj);
+  let html = null; try { const { r } = loadSidecar(doc); html = regen(doc, r); } catch {}
+  out({ ok: true, action: 'prereview', role, findings: findings.length, file: pp, html });
 }
 
 // ---- serve: loopback live review (the page writes the sidecar) -------------
@@ -1970,9 +2103,13 @@ function cmdServe() {
       if (req.method === 'GET' && url.pathname === '/api/state') {
         lastClientPollMs = Date.now();   // the page is polling → it's open
         const { r } = loadSidecar(doc);
-        // summary_sig changes when a role brief is (re)generated, so the page reloads
-        // to show it even though the DOC hash is unchanged.
-        const sumSig = (() => { try { return contentHash(readFileSync(summaryFilePath(doc), 'utf8')); } catch { return ''; } })();
+        // summary_sig changes when a role brief OR a pre-review is (re)generated,
+        // so the page reloads to show it even though the DOC hash is unchanged.
+        const sumSig = (() => {
+          const readOr = (p) => { try { return readFileSync(p, 'utf8'); } catch { return ''; } };
+          const s = readOr(summaryFilePath(doc)), p = readOr(prereviewFilePath(doc));
+          return (s || p) ? contentHash(s + '\n--\n' + p) : '';
+        })();
         return J(res, 200, { ok: true, comments: r.comments.length, auto_commit: AUTO_COMMIT, hash: liveHash(doc), summary_sig: sumSig });
       }
       // commit + push the review from the page
@@ -2121,6 +2258,14 @@ function cmdServe() {
         return J(res, 200, hit ? { ok: true, status: 'ready', role: hit.role, summary: hit }
           : { ok: true, status: 'none', role: want, available: roles.map((r) => r.role) });
       }
+      // AI pre-review: poll for a role's stored findings
+      if (req.method === 'GET' && url.pathname === '/api/prereview') {
+        const roles = readPrereviewRoles(doc);
+        const want = url.searchParams.get('role') || '';
+        const hit = findRole(roles, want);
+        return J(res, 200, hit ? { ok: true, status: 'ready', role: hit.role, findings: hit.findings, source_hash: hit.source_hash }
+          : { ok: true, status: 'none', role: want, available: roles.map((r) => r.role) });
+      }
       if (req.method === 'POST') {
         const body = await readBody(req);
         // ponytail: no sidecar lock — every core* mutator is synchronous (load→mutate→
@@ -2146,6 +2291,10 @@ function cmdServe() {
         } else if (url.pathname === '/api/address') {
           const { cm } = coreSetStatus(doc, { id: body.id, status: 'addressed' }); result = { ok: true, id: cm.id };
           emitEvent({ type: 'address', id: cm.id, doc, hint: 'agent marked a comment addressed — awaiting human confirmation' }); autoCommitFire();
+        } else if (url.pathname === '/api/seen') {
+          const s = coreSeen(doc, { viewer: body.viewer });
+          result = { ok: true, viewer: s.viewer, blocks: s.blocks };
+          emitEvent({ type: 'seen', viewer: s.viewer, doc }); autoCommitFire();
         } else if (url.pathname === '/api/accept') {
           const { cm } = coreAccept(doc, { id: body.id });
           result = { ok: true, id: cm.id, content_hash: liveHash(doc) };
@@ -2173,6 +2322,17 @@ function cmdServe() {
           try { appendFileSync(requestsPath(doc), JSON.stringify({ role: want, at: nowISO() }) + '\n'); } catch {}
           emitEvent({ type: 'summary_request', role: want, doc, hint: `ACTION: generate a role-tailored summary for "${want}" and run: seal summary --in ${doc} --role "${want}" --file <json>` });
           return J(res, 200, { ok: true, status: 'generating', role: want });
+        } else if (url.pathname === '/api/prereview') {
+          // request an AI pre-review; if not stored, ask the AI console (event) to generate it
+          const roles = readPrereviewRoles(doc);
+          const want = (body.role || '').trim();
+          const hit = findRole(roles, want);
+          if (hit && !body.regenerate) return J(res, 200, { ok: true, status: 'ready', role: hit.role, findings: hit.findings });
+          const role = hit ? hit.role : want;
+          // durable queue (kind:'prereview' keeps summary drainers untouched)
+          try { appendFileSync(requestsPath(doc), JSON.stringify({ kind: 'prereview', role, at: nowISO(), ...(body.regenerate ? { regenerate: true } : {}) }) + '\n'); } catch {}
+          emitEvent({ type: 'prereview_request', role, doc, hint: `ACTION: pre-review this doc for the "${role}" role — findings [{severity:blocker|warn|note,title,detail,src:"blk-N"}] for gaps, undefined terms, unresolved TODOs, contradictions — then run: seal prereview --in ${doc} --role "${role}" --file <findings.json>` });
+          return J(res, 200, { ok: true, status: 'generating', role });
         } else { return J(res, 404, { ok: false, error: 'unknown route' }); }
         return J(res, 200, result);
       }
@@ -2992,6 +3152,8 @@ Everyday:
   accept    apply a suggestion into the doc   --id ID
   resolve   --id ID   (alias: dismiss)      reopen --id ID
   address   --id ID [--body NOTE]   agent marks a comment addressed (awaiting human confirmation)
+  seen      mark the doc reviewed for a viewer  --as "Name"   (the next open
+            highlights the blocks that changed since — pass --as to render too)
   status    comments + anchors      [--json]
   gallery   one page listing every review under a directory  [dir] [--out f.html] [--open]
             --serve runs a live hub: each card starts/reuses that doc's live
@@ -3015,6 +3177,8 @@ Sharing:
   pr        open/reuse a GitHub PR for the review + mirror the comments onto it
   pull      pull NEW comments from the PR back into the review  [--pr URL]
   summary   write a role-tailored summary  --role "Label" [--file j.json | --json '…' | stdin]
+  prereview write AI pre-review findings for a role  --role "Label" [--file j.json | --json '…' | stdin]
+            body: {"findings":[{severity:blocker|warn|note, title, detail, src:"blk-N"?}]} (max 12)
 
 Advanced / plumbing (start does most of this for you):
   init      create the sidecar + notification setup
@@ -3024,7 +3188,7 @@ Advanced / plumbing (start does most of this for you):
   serve     raw live server (live — start wraps this)  [--port N] [--open] [--notify-cmd CMD]
   blocks    list addressable blocks           [--all]
   backfill-src   backfill source spans for existing anchors
-  pending   list role summaries the live page requested but that don't exist yet  [--json]
+  pending   list role summaries + pre-reviews the live page requested but that don't exist yet  [--json]
   hash      print bare-hex content hash
   doctor    validate the sidecar (read-only)               [--json]
 
@@ -3056,9 +3220,11 @@ const COMMAND_FLAGS = {
   reopen: { value: ['id', ...RENDER_V], bool: RENDER_B },
   address: { value: ['id', 'body', ...RENDER_V], bool: RENDER_B },
   accept: { value: ['id', ...RENDER_V], bool: RENDER_B },
-  render: { value: RENDER_V, bool: RENDER_B },
+  seen: { value: ['as', ...RENDER_V], bool: RENDER_B },
+  render: { value: [...RENDER_V, 'as'], bool: RENDER_B },
   gallery: { value: ['out', 'port', 'hub-port'], bool: ['open', 'bundle', 'serve', 'live-links'] },
   summary: { value: ['role', 'file', 'json', ...RENDER_V], bool: RENDER_B },
+  prereview: { value: ['role', 'file', 'json', ...RENDER_V], bool: RENDER_B },
   pending: { value: [], bool: ['json'] },
   commit: { value: ['message', 'm'], bool: ['push'] },
   pr: { value: ['title', 'body', 'branch'], bool: [] },
@@ -3118,10 +3284,12 @@ async function run() {
       case 'reopen': cmdSetStatus('open'); break;
       case 'address': cmdAddress(); break;
       case 'accept': cmdAccept(); break;
+      case 'seen': cmdSeen(); break;
       case 'render': cmdRender(); break;
       case 'gallery': cmdGallery(); break;
       case 'serve': cmdServe(); break;
       case 'summary': cmdSummary(); break;
+      case 'prereview': cmdPrereview(); break;
       case 'pending': cmdPending(); break;
       case 'commit': cmdCommit(); break;
       case 'pr': cmdPR(); break;

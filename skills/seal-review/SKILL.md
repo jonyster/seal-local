@@ -190,6 +190,7 @@ unfamiliar role needs you.
 | `comment --in doc.md --body B [--author A] [--anchor "exact span"] [--suggest "replacement"]` | File a comment. `--anchor` must be an **exact, unique** substring of the doc (copy it verbatim, including any markdown like `**bold**`); omit it for a document-level comment. `--suggest` (requires `--anchor`) records a proposed replacement, rendered as a del→ins diff. |
 | `reply --in doc.md --id ID --body B [--author A]` | Reply in a comment's thread. |
 | `resolve --in doc.md --id ID` / `reopen --in doc.md --id ID` | Toggle a comment's status (`dismiss` is an alias of `resolve`). |
+| `seen --in doc.md --as "Name"` | "Mark as reviewed" for a viewer: records which blocks they have seen. On the next open, blocks that changed since are highlighted with a "N blocks changed since your last review" banner. Pass `--as "Name"` to `render` to bake the highlights into a static page. |
 | `accept --in doc.md --id ID` | Apply a suggestion's proposed replacement to `doc.md` (the old→new edit), then re-render. This is how a suggestion lands in the document. |
 | `commit --in doc.md [--message M]` | Commit `doc.md` + `doc.seal.md` with `git` so collaborators (and any PR) see the review. |
 | `pr --in doc.md [--title T] [--base B]` | Open a normal **GitHub pull request** via `gh` — this is approval. Your team approves/merges/comments on it on GitHub; Seal does not track its state. |
@@ -305,7 +306,9 @@ isn't pre-baked. Do this:
    seal pending --in <doc>          # lists requested roles with no summary yet
    ```
    Generate each, then `seal summary`. The queue (`*.seal.requests.jsonl`) persists
-   every request, so nothing is lost even if the live event scrolled past.
+   every request, so nothing is lost even if the live event scrolled past. The same
+   output carries `pending_prereviews` — roles whose **AI pre-review** was requested
+   but has no stored findings yet; fulfil each with `seal prereview` (below).
 
 **Cadence:** after launching serve, each time you take a turn, glance at the
 background task output (and/or `seal pending`) and fulfil any open
@@ -325,6 +328,13 @@ agent) are the loop** — the plugin gives you the surface and the events:
    - `summary_request {role}` → read the doc, write a role-tailored digest, then
      run `seal summary --in doc.md --role "<role>" --file <json>` (or pipe JSON on
      stdin). The page is polling and swaps it in — no refresh.
+   - `prereview_request {role}` → pre-review the doc through that role's lens:
+     hunt gaps (missing success metrics, undefined terms, unresolved TODOs,
+     contradictions, missing rollback/security sections) and write structured
+     findings — `{"findings":[{"severity":"blocker|warn|note","title":"…",
+     "detail":"…","src":"blk-N"}]}` (max 12; `src` ids come from `seal blocks`) —
+     then run `seal prereview --in doc.md --role "<role>" --file <findings.json>`.
+     The page's Pre-review panel picks them up.
    - `comment` / `suggestion` / `summary_request` are also your cue to triage,
      reply, or revise the doc and re-render.
 3. Keep the task running until the user is done; stop it when they say so.

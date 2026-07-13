@@ -29,6 +29,7 @@
 // system-ui font stack (Roboto first if locally installed; no webfont fetch).
 // ============================================================================
 
+import { createHash } from 'node:crypto';
 import katex from './vendor/katex.mjs';
 
 // ---- render-time minifiers (zero-dep) -------------------------------------
@@ -300,6 +301,110 @@ export function markdownBlocks(md) {
   }));
 }
 
+// Content-addressed per-block ids for the re-review delta ("what changed since I
+// last looked"). id = sha1(block source) — ordinal-FREE on purpose: the `changed`
+// highlight set is a pure id-set difference, so folding the ordinal in would make a
+// single mid-doc insert/delete shift every downstream ordinal and flag the whole tail
+// as changed. Hashing content alone makes the delta text-based, mirroring hosted
+// blockDiff (packages/core/ai/change-brief.mjs — diff by block text). These ids are only
+// self-consistent within the plugin (same normalized md feeds both mark + render);
+// they are NOT byte-identical to hosted sha1(normalizedText + US + ordinal) and are
+// never compared across the two. mdBlockSegs preserves order, so index i in the
+// returned array still lines up with blk-i in the rendered doc.
+export function blockIds(md) {
+  return mdBlockSegs(md).map((s) => createHash('sha1').update(s.src, 'utf8').digest('hex'));
+}
+
+// Content-addressed block records for the re-review delta: { id, text, type }.
+// id === blockIds (sha1(block source), so index i still lines up with blk-i). text +
+// type feed the similarity pairing in seenDelta (mirroring hosted computeSeenDelta): a
+// vanished "seen" block only counts as an in-place EDIT rather than a removal when an
+// added block of the SAME type shares enough of its words. type is a coarse block class.
+export function blockInfos(md) {
+  return mdBlockSegs(md).map((s) => ({
+    id: createHash('sha1').update(s.src, 'utf8').digest('hex'),
+    text: s.src,
+    type: classifyBlock(s.src),
+  }));
+}
+
+// Coarse block class for edit-vs-unrelated pairing. Mirrors the intent of hosted
+// @seal/anchor classify(); the exact labels needn't byte-match hosted (these ids are
+// never compared across the two), only be self-consistent so same-kind blocks can pair
+// and different-kind blocks never do.
+function classifyBlock(src) {
+  const first = (src || '').split('\n', 1)[0];
+  if (/^#{1,6}\s/.test(first)) return 'heading';
+  if (/^\s*(`{3,}|~{3,})/.test(first)) return 'code';
+  if (/^\s*>\s?/.test(first)) return 'blockquote';
+  if (/^\s*([-*+]|\d+[.)])\s+/.test(first)) return 'list';
+  if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(first)) return 'hr';
+  if (/^\s*\$\$/.test(first)) return 'math';
+  if (first.includes('|')) return 'table';
+  return 'paragraph';
+}
+
+// Jaccard word-overlap of two blocks (1 when both are wordless, e.g. a rule) and the bar
+// above which an added block counts as an EDIT of a removed one. Ported from hosted
+// review.mjs (blockWords / blockSimilarity / EDIT_SIMILARITY) so the plugin and
+// sealmd.net compute the removed count identically.
+function blockWords(text) {
+  return new Set(String(text || '').toLowerCase().match(/[a-z0-9]+/g) || []);
+}
+function blockSimilarity(a, b) {
+  const A = blockWords(a); const B = blockWords(b);
+  if (A.size === 0 && B.size === 0) return 1;
+  let inter = 0; for (const w of A) if (B.has(w)) inter++;
+  const union = A.size + B.size - inter;
+  return union === 0 ? 0 : inter / union;
+}
+const EDIT_SIMILARITY = 0.5;
+
+// Pure delta between a viewer's seen marker and the current doc:
+// `changed` = indices (=== blk-N) of current blocks whose id is not in the seen set
+// (new or edited blocks — the highlight set). `removed` = seen blocks now gone with
+// nothing put in their place. An in-place edit surfaces as a removed+added pair of the
+// SAME block type with high word overlap; that pair is already counted as a change, so
+// its removal is NOT counted — but a genuinely new block that merely reused a deleted
+// block's slot does NOT cancel the deletion. This is the similarity-based pairing hosted
+// uses (computeSeenDelta in packages/core/review.mjs), so plugin and hosted compute
+// `removed` identically (same delete+append edit => removed 2 on both sides).
+//
+// current/seen accept rich block records ({id,text,type} from blockInfos) OR legacy
+// id-string arrays (older markers stored only block_ids). With id-only inputs there is
+// no text to pair on, so it falls back to the prior ordinal cancel-by-slot approximation,
+// preserving those markers' earlier behavior.
+export function seenDelta(current, seen) {
+  const cur = (current || []).map((b) => (typeof b === 'string' ? { id: b } : b));
+  const sn = (seen || []).map((b) => (typeof b === 'string' ? { id: b } : b));
+  const seenIds = new Set(sn.map((b) => b.id));
+  const curIds = new Set(cur.map((b) => b.id));
+  const changed = [];
+  cur.forEach((b, i) => { if (!seenIds.has(b.id)) changed.push(i); });
+  // Legacy id-only inputs → no text to pair on; keep the prior ordinal heuristic.
+  if (cur.some((b) => b.text == null) || sn.some((b) => b.text == null)) {
+    const addedAt = new Set(changed);
+    let removed = 0;
+    sn.forEach((b, i) => { if (!curIds.has(b.id) && !addedAt.has(i)) removed++; });
+    return { changed, removed };
+  }
+  const added = cur.filter((b) => !seenIds.has(b.id));
+  const removedBlocks = sn.filter((b) => !curIds.has(b.id));
+  const paired = new Array(added.length).fill(false);
+  let removed = 0;
+  for (const r of removedBlocks) {
+    let best = -1; let bestSim = 0;
+    for (let i = 0; i < added.length; i++) {
+      if (paired[i] || added[i].type !== r.type) continue;
+      const sim = blockSimilarity(r.text, added[i].text);
+      if (sim > bestSim) { bestSim = sim; best = i; }
+    }
+    if (best >= 0 && bestSim >= EDIT_SIMILARITY) { paired[best] = true; continue; }
+    removed++;
+  }
+  return { changed, removed };
+}
+
 // Inject id="blk-N" into the first tag of a top-level rendered block.
 function addBlockId(block, n) {
   return block.replace(/^(\s*)<([a-z0-9]+)(\s|>)/i, (m, ws, tag, rest) =>
@@ -310,6 +415,14 @@ function addBlockId(block, n) {
 function addBlockAttrs(block, n, extra) {
   return block.replace(/^(\s*)<([a-z0-9]+)(\s|>)/i, (m, ws, tag, rest) =>
     `${ws}<${tag} id="blk-${n}"${extra}${rest === '>' ? '>' : rest}`);
+}
+
+// Merge class="chg" into a rendered block's first tag WITHOUT emitting a
+// duplicate class attribute (e.g. <pre class="mermaid"> — the parser would
+// silently drop the second class and break Mermaid rendering).
+function addChgClass(block) {
+  return block.replace(/^(\s*)<([a-z0-9]+)([^>]*)>/i, (m, ws, tag, attrs) =>
+    /\bclass="/.test(attrs) ? `${ws}<${tag}${attrs.replace(/\bclass="/, 'class="chg ')}>` : `${ws}<${tag} class="chg"${attrs}>`);
 }
 
 // A block is inline-editable (owner Edit mode) when it's a heading or a single-line
@@ -326,10 +439,13 @@ function isEditableBlock(md) {
 // (data-editable="1"). The client rebuilds full-doc markdown from data-md — swapping
 // only the blocks the owner edited — and POSTs it to /api/doc. Kept separate from
 // renderMarkdown so its unit contract (and nested blockquote rendering) stay untouched.
-export function renderDocBody(md) {
+// `changed` (optional Set of block indices) marks re-review delta blocks with
+// class="chg" — the "changed since your last review" highlight.
+export function renderDocBody(md, changed = null) {
   return mdBlockSegs(md).map((b, n) => {
     const editable = isEditableBlock(b.src) ? ' data-editable="1"' : '';
-    return addBlockAttrs(b.html, n, ` data-md="${escapeHtml(b.src)}"${editable}`);
+    const html = changed && changed.has(n) ? addChgClass(b.html) : b.html;
+    return addBlockAttrs(html, n, ` data-md="${escapeHtml(b.src)}"${editable}`);
   }).join('\n');
 }
 
@@ -449,6 +565,37 @@ ${secs.length ? `<h3>What this means for you</h3><div class="rsecs">${rsecs}</di
 ${judg.length ? `<h3>Your call to make</h3>${judges}` : ''}
 <div class="meta2"><span>Full document: <b>${wordCount.toLocaleString()} words</b></span><span class="sep">·</span><span>${generic ? 'auto-derived from headings' : 'written for your role'}</span><span class="sep">·</span><span>open “Full doc” for everything</span></div>`;
 }
+
+// ---- the AI pre-review panel inner-HTML for ONE role ------------------------
+// Structured findings the agent wrote before humans read: severity chips (counts)
+// up top, then each finding as severity tag + title + detail, with the same
+// data-src/hassrc click-to-jump provenance the summary points use.
+const PREREV_TAG = { blocker: 'Blocker', warn: 'Warning', note: 'Note' };
+const PREREV_NOUN = { blocker: 'blocker', warn: 'warning', note: 'note' };
+const PREREV_HEAD = '<div class="pr-hd"><span class="pr-k">Pre-review</span>';
+export function prereviewReadyInner(pr) {
+  if (!pr) return '';
+  const findings = (Array.isArray(pr.findings) ? pr.findings : [])
+    .filter((f) => f && PREREV_TAG[f.severity] && String(f.title || '').trim());
+  // A stored pre-review that came back clean is a first-class outcome, not an
+  // absence of one — render an explicit clean-state panel (hosted parity, the
+  // review-page.mjs .prv-clear card) so a clean role never falls through to the
+  // "Run AI pre-review" request affordance.
+  if (!findings.length) return `${PREREV_HEAD}</div><div class="pr-clear">✓ No gaps flagged — the rubric check came back clean for this lens.</div>`;
+  const counts = { blocker: 0, warn: 0, note: 0 };
+  for (const f of findings) counts[f.severity]++;
+  const chips = ['blocker', 'warn', 'note'].filter((s) => counts[s])
+    .map((s) => `<span class="pr-chip ${s}">${counts[s]} ${PREREV_NOUN[s]}${counts[s] === 1 ? '' : 's'}</span>`).join('');
+  const items = findings.map((f) => {
+    const src = String(f.src || '').trim();
+    const jump = src ? ` data-src="${escapeHtml(src)}" tabindex="0" role="button" title="Jump to this block in the Full doc"` : '';
+    return `<div class="pr-item ${escapeHtml(f.severity)}${src ? ' hassrc' : ''}"${jump}><span class="pr-sev ${escapeHtml(f.severity)}">${PREREV_TAG[f.severity]}</span><div class="pr-bd"><div class="pr-t">${escapeHtml(String(f.title || '').trim())}${src ? '<span class="jarr" aria-hidden="true">↪</span>' : ''}</div>${String(f.detail || '').trim() ? `<div class="pr-d">${renderInline(String(f.detail))}</div>` : ''}</div></div>`;
+  }).join('');
+  return `${PREREV_HEAD}${chips}</div><div class="pr-list">${items}</div>`;
+}
+// The "no findings yet" body for serve mode — a request affordance the client
+// wires to POST /api/prereview (queues the role for the AI console to fulfil).
+const PREREV_REQ_HTML = `${PREREV_HEAD}</div><div class="pr-empty">No AI pre-review for this role yet.</div><button class="btn ghost tiny pr-req" type="button">Run AI pre-review</button>`;
 
 function avInitials(name) { return escapeHtml(String(name || '?').split(/\s+/).map((w) => w[0]).join('').slice(0, 2).toUpperCase()); }
 
@@ -587,10 +734,10 @@ export const THEME_CSS = `
 
 export function renderReviewPage({
   title, owner = null, srcName, srcUrl, docPath = '', enginePath = 'seal', roles = [],
-  curatedRoles = [], reviewerRole = '', people = [],
+  curatedRoles = [], reviewerRole = '', people = [], prereviews = [],
   canCommit = false, gitRemote = null, autoCommit = false, dirty = false, unshared = false, canPR = false, changes = null,
   mdRaw, contentHash, wordCount, comments = [], renderedAt = '', mode = 'static', token = '', generic = false,
-  localApp = false, hubUrl = null,
+  localApp = false, hubUrl = null, seen = null, seenBoot = null,
 }) {
   title = decodeEntities(title);   // "# &nbsp;X" → space, not a literal "&nbsp;"
   RENDER_MODE = mode;              // let cardActions() distinguish serve vs static export
@@ -603,7 +750,21 @@ export function renderReviewPage({
   const suggestions = comms.filter((c) => c.suggestion != null);
   const plainComments = comms.filter((c) => c.suggestion == null);
 
-  const fullHtml = renderDocBody(mdRaw);
+  const fullHtml = renderDocBody(mdRaw, seen && seen.changed.length ? new Set(seen.changed) : null);
+
+  // ---- re-review delta banner ("N blocks changed since your last review") ----
+  // Static export: baked server-side when the render was given a --as viewer with
+  // a seen marker. Serve: rendered hidden and populated client-side (seenApply)
+  // from SEAL.seenBoot once the page knows the viewer's localStorage identity —
+  // the same identity comments are attributed with. No marker → no banner.
+  const seenBanner = mode === 'serve'
+    ? '<div class="seenbanner" id="seenBanner" hidden><span class="sb-txt" id="seenTxt"></span><button class="btn ghost tiny" id="seenNext" type="button">Next change</button></div>'
+    : (seen && (seen.changed.length || seen.removed)
+        ? `<div class="seenbanner" id="seenBanner"><span class="sb-txt" id="seenTxt">${seen.changed.length === 0 ? `${seen.removed} block${seen.removed === 1 ? '' : 's'} removed since your last review` : `${seen.changed.length} block${seen.changed.length === 1 ? '' : 's'} changed since your last review${seen.removed ? ` (${seen.removed} removed)` : ''}`}</span>${seen.changed.length ? '<button class="btn ghost tiny" id="seenNext" type="button">Next change</button>' : ''}</div>`
+        : '');
+  const seenMarkBtn = mode === 'serve'
+    ? '<button class="seenmark" id="seenMark" type="button" title="Record that you have reviewed this version — the next time it changes, the changed blocks are highlighted for you">✓ Mark as reviewed</button>'
+    : '';
 
   // http(s) url → open it (GitHub). Otherwise a button that reveals doc.md in the OS
   // file manager (browsers block file:// nav, so a plain link wouldn't work).
@@ -695,6 +856,18 @@ export function renderReviewPage({
 </div>
 <div id="sumReady">${roleMap[defaultSlug]}</div>`;
 
+  // ---- AI pre-review: per-role structured findings, keyed by slug like the
+  // summaries. The active role's panel bakes into the rail; the client swaps it
+  // on role switch (updatePrereview). Serve mode with nothing stored renders the
+  // request affordance; a static export renders nothing.
+  const preMap = {};
+  for (const p of (Array.isArray(prereviews) ? prereviews : [])) {
+    const slug = slugifyRole(p && p.role) || 'general';
+    const inner = prereviewReadyInner(p);
+    if (inner) preMap[slug] = inner;
+  }
+  const preReviewHtml = preMap[defaultSlug] || (mode === 'serve' ? PREREV_REQ_HTML : '');
+
   // ---- Change Brief rail pane: what CHANGED in the doc since the brief was written
   // (the baseline snapshot), ranked high-first — added/removed sections = High,
   // modified = Med. Each a number badge + severity tag (mirrors the prototype). Not
@@ -751,11 +924,12 @@ export function renderReviewPage({
   const shippedSummaries = {};
   for (const k in roleMap) if (k !== defaultSlug) shippedSummaries[k] = roleMap[k];
   const SEAL_JS_DATA = JSON.stringify({
-    summaries: shippedSummaries, labels: roleLabels, defaultSlug, generic: isGeneric, title: title || srcName, owner: owner || null,
+    summaries: shippedSummaries, prereviews: preMap, labels: roleLabels, defaultSlug, generic: isGeneric, title: title || srcName, owner: owner || null,
     docPath, enginePath, srcName, mode, wordCount, contentHash,
     people: Array.isArray(people) ? people : [],
     taxonomy: taxonomy.map((t) => ({ slug: t.slug, label: t.label })),
     canCommit, gitRemote, autoCommit, dirty, unshared, canPR, token, localApp,
+    seenBoot: seenBoot || null,
   }).replace(/</g, '\\u003c');
 
   return `<!DOCTYPE html><html lang="en" data-theme="dark"><head>
@@ -952,6 +1126,17 @@ export function renderReviewPage({
   .page [id^="blk-"].blk-ref::before{content:"";position:absolute;left:-14px;top:.25em;bottom:.25em;width:3px;border-radius:2px;background:var(--seal);opacity:.55}
   .page [id^="blk-"].blk-flash{animation:blkflash 1.5s ease}
   @keyframes blkflash{0%,100%{background:transparent}12%{background:var(--seal-soft)}}
+  /* re-review delta: blocks changed since the viewer's "Mark as reviewed" marker */
+  .page [id^="blk-"].chg{position:relative;background:var(--amber-soft);border-radius:var(--r-sm)}
+  .page [id^="blk-"].chg::before{content:"";position:absolute;left:-14px;top:.25em;bottom:.25em;width:3px;border-radius:2px;background:var(--amber);opacity:.75}
+  .seenbanner{display:flex;align-items:center;gap:10px;margin:0 0 18px;padding:8px 12px;font-size:12.5px;
+    border:1px solid var(--line-strong);border-left:3px solid var(--amber);border-radius:var(--r-md);background:var(--amber-soft);color:var(--ink-soft)}
+  .seenbanner[hidden]{display:none}
+  .seenbanner .sb-txt{flex:1;min-width:0;font-weight:var(--w-announce)}
+  .seenmark{display:inline-flex;position:absolute;top:10px;right:44px;z-index:6;align-items:center;gap:5px;padding:4px 10px;font:inherit;font-size:12px;font-weight:600;
+    border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--muted);cursor:pointer;opacity:.5;transition:opacity .12s,color .12s,border-color .12s}
+  .page:hover .seenmark,.seenmark:focus-visible{opacity:1;color:var(--ok);border-color:var(--ok-line)}
+  body.view-md .seenmark{display:none}
   /* inline block editor (serve + owner): edit headings/paragraphs in place, like sealmd.net */
   body.editing-on #docBody [data-editable]{border-radius:5px;cursor:text;transition:background .12s ease,box-shadow .12s ease}
   body.editing-on #docBody [data-editable]:hover{background:var(--fill)}
@@ -1073,6 +1258,29 @@ export function renderReviewPage({
   .bchg-sev.med::before{background:var(--amber,#d9a800)}
   .brief-uptodate{font-size:12.5px;color:var(--muted);line-height:1.5}
   .brieffoot{font-size:11px;color:var(--muted);padding:0 16px 12px;text-align:center}
+  /* AI pre-review panel (rail, above the composer) */
+  .prerev{background:var(--paper);border:1px solid var(--card-border);border-radius:var(--r-lg);box-shadow:var(--shadow-card);padding:14px;margin-bottom:12px}
+  .prerev:empty{display:none}
+  .prerev .pr-hd{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .prerev .pr-k{font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:600;color:var(--muted);margin-right:auto}
+  .pr-chip{font-size:11px;font-weight:600;border-radius:var(--r-pill);padding:2px 8px;border:1px solid var(--line-strong);background:var(--fill);color:var(--muted)}
+  .pr-chip.blocker{color:var(--sev-high);background:var(--del-soft);border-color:transparent}
+  .pr-chip.warn{color:var(--amber);background:var(--amber-soft);border-color:transparent}
+  .pr-list{margin-top:4px}
+  .pr-item{display:flex;gap:8px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)}
+  .pr-item:last-child{border-bottom:0;padding-bottom:2px}
+  .pr-item.hassrc{cursor:pointer}
+  .pr-sev{flex-shrink:0;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;border-radius:var(--r-sm);padding:2px 6px;margin-top:1px;color:var(--muted);background:var(--fill)}
+  .pr-sev.blocker{color:var(--sev-high);background:var(--del-soft)}
+  .pr-sev.warn{color:var(--amber);background:var(--amber-soft)}
+  .pr-item .pr-bd{min-width:0}
+  .pr-item .pr-t{font-size:13px;font-weight:600;color:var(--ink);line-height:1.4}
+  .pr-item .pr-d{font-size:12.5px;color:var(--ink-soft);margin-top:2px;line-height:1.5}
+  .pr-empty{font-size:12.5px;color:var(--muted);margin-top:8px;line-height:1.5}
+  .pr-clear{font-size:12.5px;color:var(--ink-soft);margin-top:8px;line-height:1.5}
+  .prerev .pr-req{margin-top:8px}
+  .pr-pending{display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--ink-soft);margin-top:10px;line-height:1.45}
+  .pr-pending .sk-spin{width:14px;height:14px;border:2px solid var(--line-strong);border-top-color:var(--muted);border-radius:50%;animation:sk-spin .7s linear infinite;flex-shrink:0}
   .cmt-compose{margin-bottom:12px}
   .cmt-quote{display:flex;align-items:flex-start;gap:6px;background:var(--panel);border-left:2px solid var(--seal);padding:8px 12px;margin-bottom:8px;border-radius:var(--r-sm);font-size:12px;color:var(--ink-soft)}
   .cmt-quote[hidden]{display:none}
@@ -1170,7 +1378,7 @@ export function renderReviewPage({
   .offline-banner{position:fixed;top:0;left:0;right:0;z-index:200;background:#b3261e;color:#fff;text-align:center;padding:7px 14px;font-size:12.5px;font-weight:600;box-shadow:var(--shadow-card)}
   .offline-banner code{background:rgba(255,255,255,.18);border-radius:3px;padding:0 4px}
   .opt-pending{opacity:.6}
-  body.offline #cmtPost,body.offline #scPost,body.offline [data-accept],body.offline [data-dismiss],body.offline [data-confirm],body.offline #selbtn{pointer-events:none;opacity:.45}
+  body.offline #cmtPost,body.offline #scPost,body.offline [data-accept],body.offline [data-dismiss],body.offline [data-confirm],body.offline [data-reopen],body.offline #selbtn{pointer-events:none;opacity:.45}
   body.offline #cmtInput,body.offline #scInput{opacity:.6;pointer-events:none}
   .railjump{position:fixed;right:16px;bottom:64px;z-index:81;display:none;align-items:center;gap:7px;background:var(--ink);color:var(--paper);padding:8px 12px;border-radius:var(--r-pill);font-size:12px;font-weight:600;text-decoration:none;box-shadow:var(--shadow-pop);cursor:pointer}
   .railjump:hover{background:var(--ink-press)}
@@ -1374,7 +1582,7 @@ export function renderReviewPage({
   <div class="canvas-area">
     <div class="pagecol">
       <section class="summary" id="docSummary"><button class="ide-max" data-max="summary" type="button" aria-label="Expand summary panel" title="Expand / restore panel (Esc)"><svg class="mx-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg><svg class="mn-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></svg><span class="ide-max-lbl">Exit full screen</span></button>${summaryHtml}</section>
-      <article class="page" id="page"><button class="ide-max" data-max="doc" type="button" aria-label="Expand document panel" title="Expand / restore panel (Esc)"><svg class="mx-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg><svg class="mn-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></svg><span class="ide-max-lbl">Exit full screen</span></button>${mode === 'serve' ? '<button class="editdoc" id="editDoc" type="button" title="Edit the document inline">✎ Edit</button><div class="docmd" id="docMd" hidden><div class="mdbar"><span>Raw Markdown source</span><span class="spacer"></span><button class="btn ghost tiny" id="mdCopy" type="button">Copy</button></div><pre class="md-src" id="mdSrc"></pre></div>' : ''}<div class="docbody" id="docBody">${fullHtml}</div></article>
+      <article class="page" id="page"><button class="ide-max" data-max="doc" type="button" aria-label="Expand document panel" title="Expand / restore panel (Esc)"><svg class="mx-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg><svg class="mn-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></svg><span class="ide-max-lbl">Exit full screen</span></button>${mode === 'serve' ? '<button class="editdoc" id="editDoc" type="button" title="Edit the document inline">✎ Edit</button><div class="docmd" id="docMd" hidden><div class="mdbar"><span>Raw Markdown source</span><span class="spacer"></span><button class="btn ghost tiny" id="mdCopy" type="button">Copy</button></div><pre class="md-src" id="mdSrc"></pre></div>' : ''}${seenMarkBtn}${seenBanner}<div class="docbody" id="docBody">${fullHtml}</div></article>
       <div class="ide-rz" data-rz="sum" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Resize summary panel"></div>
     </div>
     <aside class="rail">
@@ -1393,6 +1601,7 @@ export function renderReviewPage({
       </div>
 
       <div class="railpane${railStart === 'comments' ? ' on' : ''}" id="paneComments">
+        <div class="prerev" id="preReview">${preReviewHtml}</div>
         <div class="cmt-compose">
           <div class="cmt-quote" id="cmtQuote" hidden><span class="cq-text" id="cmtQuoteText"></span>
             <button class="cq-x" id="cmtQuoteClear" type="button" aria-label="Remove pin">&times;</button></div>
@@ -1616,6 +1825,7 @@ function applyRole(slug){
   const wrap=document.createElement('div');wrap.id='sumReady';wrap.innerHTML=summaryFor(slug);
   pick.parentNode.appendChild(wrap);
   setActiveRole(slug,displayLabel(slug));
+  updatePrereview(slug,labelFor(slug));
   try{sessionStorage.setItem('seal-role',slug)}catch(e){}
 }
 // No live generation, no spinner, no polling: hand the user the EXACT command to
@@ -1632,6 +1842,7 @@ function showPasteCommand(label,near){
   const wrap=document.createElement('div');wrap.id='sumReady';wrap.innerHTML=summaryFor(near);
   pick.parentNode.appendChild(wrap);
   setActiveRole(near,label);
+  updatePrereview(slugifyRole(label)||near,label);
 }
 
 // Serve: generate the summary right here — POST /api/role, the server shells out
@@ -1645,6 +1856,7 @@ function generateRoleLive(label,near){
   const wrap=document.createElement('div');wrap.id='sumReady';wrap.innerHTML=summaryFor(near);
   pick.parentNode.appendChild(wrap);
   setActiveRole(near,label);
+  updatePrereview(slugifyRole(label)||near,label);
   // On failure: the desktop app has its own AI, so a paste-into-Claude-Code fallback
   // makes no sense there — just report the error (hosted behaves the same way).
   // server-side generation errors keep their own message; a NETWORK failure goes
@@ -1654,7 +1866,7 @@ function generateRoleLive(label,near){
     .then(r=>r.json())
     .then(j=>{
       if(j.ok){try{sessionStorage.setItem('seal-role',slugifyRole(label))}catch(e){}location.reload();}
-      else onFail(j.error||'The summary didn\'t generate — try that role again.');
+      else onFail(j.error||'The summary didn\\'t generate — try that role again.');
     })
     .catch(e=>{netFail(e,"the summary didn't generate.");onFail(null);});
 }
@@ -1695,6 +1907,33 @@ document.getElementById('docSummary').addEventListener('submit',e=>{
 document.addEventListener('click',e=>{if(!e.target.closest('.rolepick'))closeRolePick();});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeRolePick();});
 // The active role + its summary body render server-side; no initial JS pass needed.
+
+// ---- AI pre-review panel: follows the active role ----
+// SEAL.prereviews[slug] holds each role's ready panel HTML (the default role's is
+// also baked into #preReview server-side). A role with no stored findings shows the
+// "Run AI pre-review" affordance in serve mode; a static export shows nothing
+// (.prerev:empty collapses). The request POSTs /api/prereview, which queues the
+// role for the AI console; the fulfilled findings bump summary_sig -> page reload.
+var PREREV_REQ=${JSON.stringify(mode === 'serve' ? PREREV_REQ_HTML : '')};
+var PREREV_SLUG=SEAL.defaultSlug,PREREV_LABEL=labelFor(SEAL.defaultSlug);
+function updatePrereview(slug,label){
+  PREREV_SLUG=slug;PREREV_LABEL=label||labelFor(slug);
+  var el=document.getElementById('preReview');if(!el)return;
+  el.innerHTML=SEAL.prereviews[slug]||(SEAL.mode==='serve'?PREREV_REQ:'');
+}
+function requestPrereview(){
+  var el=document.getElementById('preReview');if(!el||SEAL.mode!=='serve')return;
+  var slug=PREREV_SLUG,label=PREREV_LABEL;
+  el.innerHTML='<div class="pr-hd"><span class="pr-k">Pre-review</span></div><div class="rolenote"><span class="sk-spin"></span><span>Pre-reviewing for <b>'+escapeText(label)+'</b> — findings appear here when the agent finishes.</span></div>';
+  fetch('/api/prereview',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({role:label})})
+    .then(r=>r.json())
+    .then(j=>{
+      if(j.ok&&j.status==='ready'){location.reload();return;}
+      if(!j.ok){updatePrereview(slug,label);toast(j.error||"the pre-review didn't start.");}
+    })
+    .catch(e=>{updatePrereview(slug,label);netFail(e,"the pre-review didn't start.");});
+}
+document.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('.pr-req');if(b)requestPrereview();});
 
 // ---- bidirectional anchor <-> comment focus ----
 function cleanQuote(s){return String(s||'').replace(/[*_\`]/g,'').replace(/\\s+/g,' ').trim();}
@@ -1785,9 +2024,89 @@ async function liveRefresh(){
     const ns=doc.getElementById('sugCnt'),cs=document.getElementById('sugCnt');
     if(ns&&cs){cs.textContent=ns.textContent;cs.style.display=ns.style.display;}
     try{setPane('comments');}catch(_){}
-    highlightAnchors();scheduleAlign();markReferencedBlocks();
+    highlightAnchors();scheduleAlign();markReferencedBlocks();seenApply();
   }catch(e){window.__sealReloading=true;location.reload();}
 }
+
+// ---- re-review delta: highlight what changed since the viewer's marker ----
+// Serve only: SEAL.seenBoot = { ids (current block ids, index === blk-N), infos
+// (current [{id,text,type}] for the similarity pairing), viewers (name -> {block_ids,
+// blocks, at}) }. The viewer is the same localStorage identity that comments are
+// attributed with. Static exports bake the delta server-side (seal render --as "Name"),
+// so seenApply no-ops there (no seenBoot).
+var seenCycle=-1;
+// Similarity pairing mirror of render-core seenDelta / hosted computeSeenDelta: a seen
+// block that vanished is only cancelled (an in-place edit, not a removal) when an added
+// block of the SAME type shares >= 0.5 of its words.
+function seenWordSet(t){var m=(''+(t||'')).toLowerCase().match(/[a-z0-9]+/g)||[],s={},i;for(i=0;i<m.length;i++)s[m[i]]=1;return s;}
+function seenSim(a,b){var A=seenWordSet(a),B=seenWordSet(b),ak=Object.keys(A),bk=Object.keys(B);if(!ak.length&&!bk.length)return 1;var inter=0,i;for(i=0;i<ak.length;i++)if(B[ak[i]])inter++;var u=ak.length+bk.length-inter;return u?inter/u:0;}
+function seenRemoved(curInfos,seenBlocks,curSet,seenSet){
+  var added=curInfos.filter(function(b){return !seenSet[b.id];});
+  var rem=seenBlocks.filter(function(b){return !curSet[b.id];});
+  var paired=added.map(function(){return false;}),count=0;
+  rem.forEach(function(r){
+    var best=-1,bestSim=0,i;
+    for(i=0;i<added.length;i++){if(paired[i]||added[i].type!==r.type)continue;var sim=seenSim(r.text,added[i].text);if(sim>bestSim){bestSim=sim;best=i;}}
+    if(best>=0&&bestSim>=0.5){paired[best]=true;return;}
+    count++;
+  });
+  return count;
+}
+function seenApply(){
+  var boot=SEAL.seenBoot,banner=document.getElementById('seenBanner');
+  if(!boot||!banner)return;
+  var viewer='';try{viewer=(localStorage.getItem('seal-author')||'').trim()}catch(_){}
+  var marker=viewer&&boot.viewers?boot.viewers[viewer]:null;
+  if(!marker){banner.hidden=true;return;}
+  var seenIds=marker.block_ids||[];
+  var had={};seenIds.forEach(function(id){had[id]=1;});
+  var cur={};boot.ids.forEach(function(id){cur[id]=1;});
+  var changed=[];boot.ids.forEach(function(id,i){if(!had[id])changed.push(i);});
+  var removed;
+  if(boot.infos&&marker.blocks){
+    removed=seenRemoved(boot.infos,marker.blocks,cur,had);
+  }else{
+    var addedAt={};changed.forEach(function(i){addedAt[i]=1;});
+    removed=0;seenIds.forEach(function(id,i){if(!cur[id]&&!addedAt[i])removed++;});
+  }
+  changed.forEach(function(i){var el=document.getElementById('blk-'+i);if(el)el.classList.add('chg');});
+  if(!changed.length&&!removed){banner.hidden=true;return;}
+  var t=document.getElementById('seenTxt');
+  if(t)t.textContent=changed.length===0?(removed+' block'+(removed===1?'':'s')+' removed since your last review'):(changed.length+' block'+(changed.length===1?'':'s')+' changed since your last review'+(removed?' ('+removed+' removed)':''));
+  var nx=document.getElementById('seenNext');if(nx)nx.style.display=changed.length?'':'none';
+  banner.hidden=false;
+}
+function seenNextJump(){
+  var blks=page?page.querySelectorAll('.docbody .chg'):[];
+  if(!blks.length)return;
+  seenCycle=(seenCycle+1)%blks.length;
+  var el=blks[seenCycle];
+  if(!body.classList.contains('view-full'))setView('full');
+  el.classList.remove('blk-flash');void el.offsetWidth;el.classList.add('blk-flash');
+  if(el.scrollIntoView)el.scrollIntoView({behavior:'smooth',block:'center'});
+}
+async function seenMarkReviewed(){
+  var viewer='';try{viewer=(localStorage.getItem('seal-author')||'').trim()}catch(_){}
+  if(!viewer){
+    viewer=(prompt('Your name — so the next open can highlight what changed for you:')||'').trim();
+    if(!viewer)return;
+    try{localStorage.setItem('seal-author',viewer)}catch(_){}
+  }
+  try{
+    var j=await(await fetch('/api/seen',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({viewer:viewer})})).json();
+    if(!j.ok){toast('Error: '+(j.error||'failed'));return;}
+    if(SEAL.seenBoot){if(!SEAL.seenBoot.viewers)SEAL.seenBoot.viewers={};SEAL.seenBoot.viewers[viewer]={block_ids:SEAL.seenBoot.ids.slice(),blocks:SEAL.seenBoot.infos?SEAL.seenBoot.infos.slice():undefined,at:new Date().toISOString()};}
+    var banner=document.getElementById('seenBanner');if(banner)banner.hidden=true;
+    if(page)page.querySelectorAll('.docbody .chg').forEach(function(el){el.classList.remove('chg');});
+    seenCycle=-1;
+    toast('Marked as reviewed — the next time this document changes, the changed blocks are highlighted for you');
+  }catch(e){netFail(e,"that didn't save.");}
+}
+document.addEventListener('click',function(e){
+  if(e.target.closest&&e.target.closest('#seenNext')){e.preventDefault();seenNextJump();return;}
+  if(e.target.closest&&e.target.closest('#seenMark')){e.preventDefault();seenMarkReviewed();return;}
+});
+if(SEAL.mode==='serve')seenApply();
 
 // ---- optimistic comment append (zero network round-trip before it shows) ----
 // Render the new comment card from what the user typed, drop it in instantly, then
