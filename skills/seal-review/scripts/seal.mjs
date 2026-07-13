@@ -24,6 +24,7 @@
 //   reply    --in doc.md --id ID [--author A] --body B
 //   resolve  --in doc.md --id ID                  mark a comment resolved
 //   reopen   --in doc.md --id ID                  reopen a resolved comment
+//   address  --in doc.md --id ID [--body note]    agent marks a comment addressed (awaiting human confirm)
 //   render   --in doc.md [--out f.html] [--summary s.json] [--open]
 //   hash     --in doc.md                          print bare-hex content hash
 //   doctor   --in doc.md [--json]                 validate the sidecar (read-only)
@@ -41,7 +42,7 @@ import { gzipSync } from 'node:zlib';
 import { randomBytes, createHash } from 'node:crypto';
 import { dirname, basename, relative, resolve, extname, sep, join } from 'node:path';
 import { normalizeMarkdown, contentHash } from './anchor.mjs';
-import { renderReviewPage, deriveSummary, markdownBlocks, escapeHtml, minCss, decodeEntities, THEME_CSS, SEAL_SVG, FAVICON_HREF } from './render-core.mjs';
+import { renderReviewPage, deriveSummary, markdownBlocks, blockInfos, seenDelta, escapeHtml, minCss, decodeEntities, THEME_CSS, SEAL_SVG, FAVICON_HREF } from './render-core.mjs';
 import { resolveMentions, notifyEnabled, dispatch as notifyDispatch, makeDigest, resolvePerson,
   sendSlack, sendTeams, sendEmail, sendEmailRich, formatEvent, extractPeople } from './notify.mjs';
 
@@ -300,10 +301,35 @@ function upsertSummaryRole(doc, roleObj) {
   return sp;
 }
 
+// ---- AI pre-review findings (persisted in <doc>.seal.prereview.json) -------
+// Structured role-rubric findings the agent writes BEFORE humans read: gaps,
+// undefined terms, unresolved TODOs, contradictions — filtered through one
+// reviewer role's lens. Same storage shape as summaries: { roles: [...] }.
+function prereviewFilePath(doc) { return doc.replace(/\.md$/i, '') + '.seal.prereview.json'; }
+function readPrereviewRoles(doc) {
+  const pp = prereviewFilePath(doc);
+  if (!existsSync(pp)) return [];
+  try {
+    const j = JSON.parse(readFileSync(pp, 'utf8'));
+    if (Array.isArray(j.roles)) return j.roles;
+  } catch {}
+  return [];
+}
+function upsertPrereviewRole(doc, roleObj) {
+  const pp = prereviewFilePath(doc);
+  let roles = readPrereviewRoles(doc);
+  const i = roles.findIndex((r) => (r.role || '').toLowerCase() === (roleObj.role || '').toLowerCase());
+  if (i >= 0) roles[i] = roleObj; else roles.push(roleObj);
+  const tmp = pp + '.tmp';
+  writeFileSync(tmp, JSON.stringify({ roles }, null, 2));
+  renameSync(tmp, pp);
+  return pp;
+}
+
 // ---- canonical serializers (fixed key order per kind => stable diffs) ------
 const KEY_ORDER = {
   document: ['kind', 'seal_schema_version', 'normalization_version', 'source', 'title', 'owner', 'notify', 'created_at'],
-  state: ['kind', 'status', 'content_hash', 'updated_at'],
+  state: ['kind', 'status', 'content_hash', 'seen', 'updated_at'],
   comment: ['kind', 'id', 'author', 'anchor', 'suggestion', 'accepted', 'mentions', 'body', 'status', 'content_hash', 'created_at', 'thread', 'origin', 'external_ref'],
 };
 function canon(kind, obj) {
@@ -469,6 +495,23 @@ function buildPage(doc, r, { mode = 'static', token = '' } = {}) {
   const genericSummary = !roles.length;
   if (genericSummary) roles = [{ role: 'General', ...deriveSummary(md, wordCount) }];
   const comments = r.comments.map((cm) => ({ ...cm, anchor_status: resolveAnchor(cm.anchor, md) }));
+  // Re-review delta ("what changed since I last looked"): seen markers live on the
+  // sidecar state record as { viewer: { content_hash, block_ids, at } }. A static
+  // render bakes the --as viewer's delta into the page; serve ships the marker map
+  // and the page resolves the viewer client-side (its localStorage identity — the
+  // same one /api/comment attributes authors with).
+  const infos = blockInfos(md);
+  const ids = infos.map((b) => b.id);
+  const seenMap = (r.state && r.state.seen) || {};
+  let seen = null;
+  if (mode !== 'serve') {
+    const asViewer = (arg('as') || '').trim();
+    const marker = asViewer ? seenMap[asViewer] : null;
+    // marker.blocks ([{id,text,type}]) on new markers → similarity pairing; older markers
+    // carry only block_ids, so seenDelta falls back to the ordinal heuristic for them.
+    if (marker) seen = { viewer: asViewer, ...seenDelta(infos, marker.blocks || marker.block_ids), at: marker.at };
+  }
+  const seenBoot = mode === 'serve' ? { ids, infos, viewers: seenMap } : null;
   let srcUrl = null;
   try { srcUrl = pathToFileURL(realpathSync(doc)).href; } catch {}
   // Canonical reviewer-role taxonomy — identical to ai/summary.mjs REVIEWER_ROLES /
@@ -504,9 +547,15 @@ function buildPage(doc, r, { mode = 'static', token = '' } = {}) {
   return renderReviewPage({
     title: r.document.title, owner: r.document.owner || null, srcName: r.document.source, srcUrl, docPath: doc, enginePath: ENGINE,
     roles, curatedRoles, reviewerRole: (roles[0] && roles[0].role) || 'General',
+    prereviews: readPrereviewRoles(doc),
     people, canCommit: git.inRepo, gitRemote: git.remote, autoCommit: AUTO_COMMIT, dirty: gitDirty(doc, git), unshared: unsharedComments(doc, git), changes: docChanges(doc),
     canPR: git.inRepo && !!git.remote && ghReady(),
-    mdRaw: md, contentHash: ch, wordCount, comments, mode, token, generic: genericSummary,
+    mdRaw: md, contentHash: ch, wordCount, comments, mode, token, generic: genericSummary, seen, seenBoot,
+    // SEAL_LOCAL_APP=1 (set by the Mac app): hide the sealmd.net sign-in/publish
+    // paths — the desktop app is standalone, no account needed.
+    localApp: process.env.SEAL_LOCAL_APP === '1',
+    // set by the gallery hub on its serve children → shows a "← Documents" back link
+    hubUrl: process.env.SEAL_HUB_URL || null,
     renderedAt: 'rendered ' + nowISO(),
   });
 }
@@ -515,6 +564,7 @@ function gitDirty(doc, git) {
   if (!git || !git.inRepo) return false;
   try {
     const files = [doc, sidecarPath(doc)]; const sj = summaryFilePath(doc); if (existsSync(sj)) files.push(sj);
+    const pj = prereviewFilePath(doc); if (existsSync(pj)) files.push(pj);
     const rel = files.map((f) => { try { return relative(git.root, realpathSync(f)); } catch { return f; } });
     const st = execFileSync('git', ['status', '--porcelain', '--', ...rel], { cwd: git.root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
     return st.trim().length > 0;
@@ -567,6 +617,7 @@ function makeBundle(doc) {
   writeFileSync(htmlFile, buildPage(doc, r, { mode: 'static' }), 'utf8');
   const parts = [htmlFile, doc, sidecarPath(doc)];
   const sj = summaryFilePath(doc); if (existsSync(sj)) parts.push(sj);
+  const pj = prereviewFilePath(doc); if (existsSync(pj)) parts.push(pj);
   const files = parts.filter((f) => existsSync(f));
   const dir = dirname(realpathSync(doc));
   const base = basename(doc).replace(/\.md$/i, '');
@@ -694,7 +745,7 @@ function cmdInit() {
 }
 // `start <doc.md>` — the one simple command: init if needed (owner from git),
 // warn about git shareability, then open the live review.
-function cmdStart() {
+async function cmdStart() {
   const doc = docPath();
   const sp = sidecarPath(doc);
   const git = gitInfo(dirname(doc));
@@ -707,8 +758,127 @@ function cmdStart() {
   else console.error(`✓  git repo${git.remote ? ' (' + git.remote + ')' : ''} — commit ${basename(doc)} + ${basename(sp)} so collaborators can view the review.`);
   if (!owner) console.error('⚠  No owner set, and git has no user.name. Set one: `--owner "Name"` (or `git config user.name`). The owner is the doc author / notify target.');
   else console.error(`👤 Owner: ${owner}${initRes ? ` (from ${initRes.ownerSource})` : ''}.`);
+  // Hub adoption: if a gallery hub (`seal gallery --serve`) is already live on the
+  // loopback port and this doc lives inside its workspace root, hand the doc to
+  // THAT process instead of spawning our own live server — so one hub owns every
+  // live page (the desktop app opens each card in a single window). ANY failure
+  // falls through to the status-quo self-served path below; adoption must never
+  // make `start` worse than not trying.
+  if (!flag('no-hub')) {
+    const adopt = await tryAdoptHub(doc, sp);
+    if (adopt.adopted) return;
+    // The teaching moment for the fallback: name what this session is, WHY the
+    // handoff didn't happen, and the durable alternative — in the same words the
+    // page's provenance chip uses. "No app running" when one IS running (just on
+    // a different folder) would be a lie, so each reason gets its own line.
+    if (adopt.reason === 'outside-root') console.error(`ℹ  ${adopt.localApp ? 'Your SealMD app is' : 'SealMD on this computer is'} running, but this document is outside the folder it shows (${adopt.root}) — opening a temporary review page instead. ${adopt.localApp ? 'In the SealMD app, "Choose Documents Folder…" can include it.' : 'Restart SealMD on this computer, pointed at a folder that includes this document.'}`);
+    else if (adopt.reason === 'handoff-failed') console.error(`ℹ  Couldn't hand this document to ${adopt.localApp ? 'the SealMD app' : 'SealMD on this computer'} — opening a temporary review page instead.`);
+    else console.error('ℹ  No SealMD app is running — opening a temporary review page instead. It lasts only while this command is running; open the SealMD app to keep reviews in one place.');
+  }
   START_OPEN = true;
   cmdServe();
+}
+// This CLI's own revision: a content hash of the engine — seal.mjs AND
+// render-core.mjs, since a renderer-only change (page chrome, provenance chip)
+// is exactly the kind of skew the stale-bundled-CLI incident shipped. Cheap,
+// needs no version bumping, and identical bytes ⇒ identical rev. /healthz
+// reports it so an adopting `start` can detect a hub running DIFFERENT code.
+let CLI_REV_CACHE = null;
+function cliRev() {
+  if (CLI_REV_CACHE) return CLI_REV_CACHE;
+  try {
+    const dir = dirname(fileURLToPath(import.meta.url));
+    const h = createHash('sha256');
+    for (const f of ['seal.mjs', 'render-core.mjs']) h.update(readFileSync(join(dir, f)));
+    CLI_REV_CACHE = h.digest('hex').slice(0, 12);
+  } catch { CLI_REV_CACHE = 'unknown'; }
+  return CLI_REV_CACHE;
+}
+// Path containment on the OS's real separator — a hardcoded '/' never matches the
+// backslash paths Windows resolve()/realpathSync() return, wrongly rejecting every
+// doc there. `s` is injectable only so tests can exercise the win32 form from any OS.
+export function underRoot(child, root, s = sep) {
+  return (child + s).startsWith(root.endsWith(s) ? root : root + s);
+}
+// Try to hand `doc` to an already-running gallery hub on the loopback SEAL_HUB_PORT
+// (default 4400). Returns {adopted:true} ONLY when the hub adopted the doc and we
+// emitted the success result + opened its url. Every failure returns
+// {adopted:false, reason} so the caller can say WHY it fell back:
+//   'no-hub'         — nothing (or a foreign server) answered on the port
+//   'outside-root'   — a hub answered but the doc is outside its root (+ root)
+//   'handoff-failed' — hub identified, but /api/new failed or returned a bad url
+// The caller self-serves on all of them; adoption never makes `start` worse.
+async function tryAdoptHub(doc, sp) {
+  const NO_HUB = { adopted: false, reason: 'no-hub' };
+  const port = Number(process.env.SEAL_HUB_PORT) || 4400;
+  const base = `http://127.0.0.1:${port}`;  // loopback only — never trust a remote "hub"
+  try {
+    // 1) identify the hub and learn its workspace root. The `app` marker keeps a
+    // random dev server squatting the port from being mistaken for the seal hub.
+    const hr = await fetch(base + '/healthz', { signal: AbortSignal.timeout(1500) });
+    if (!hr.ok) return NO_HUB;
+    const j = await hr.json();
+    if (!j || j.app !== 'sealmd-hub' || !j.root) return NO_HUB;
+    // Past this point a real hub answered, so failures must NOT claim "no app is
+    // running" — they carry localApp so the fallback line names the right surface.
+    const failed = { adopted: false, reason: 'handoff-failed', localApp: !!j.localApp };
+    // 2) the doc must live INSIDE the hub's root. realpath BOTH sides so a symlinked
+    // component (macOS /tmp → /private/tmp, a symlinked Documents, or a link under
+    // root) can't false-reject a valid doc or smuggle one in from outside — mirrors
+    // the /api/new realpath hardening.
+    let realDoc, realRoot;
+    try { realDoc = realpathSync(doc); } catch { return failed; }
+    try { realRoot = realpathSync(j.root); } catch { return failed; }
+    if (!underRoot(realDoc, realRoot)) return { adopted: false, reason: 'outside-root', root: realRoot, localApp: !!j.localApp };
+    // 3) ask the hub to init + serve the doc; it returns the live url it owns.
+    // Everything from here on is a POST-identification failure: a real hub already
+    // answered /healthz, so if the handoff throws (timeout, dropped connection,
+    // non-JSON/HTML body, a hub too old to have /api/new → 404 whose body isn't
+    // JSON) it must surface as 'handoff-failed' naming the right surface — NOT fall
+    // through to the outer catch, which would lie with "No SealMD app is running".
+    try {
+      const pr = await fetch(base + '/api/new', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path: realDoc }),
+        signal: AbortSignal.timeout(30000),
+      });
+      const pj = await pr.json();
+      if (!pj || pj.ok !== true || !pj.url) return failed;   // no url → hub couldn't serve it; self-serve instead
+      const url = pj.url;
+      // Constrain the hub-returned URL to loopback http: a squatter that faked
+      // /healthz can't send the browser to https://evil.example or a custom
+      // scheme that launches an app. Scheme + host only — the PORT is
+      // legitimately the hub's choice (each doc gets its own serve child), so a
+      // fake hub can still point at another local port; blast radius there is a
+      // local GET in a browser. (Node's URL parser returns IPv6 hostnames WITH
+      // brackets: '[::1]'.)
+      let u; try { u = new URL(url); } catch { return failed; }
+      if (u.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)) return failed;
+      // A hub running different code than this CLI still works (adopt anyway — never
+      // worse than self-serve), but say so LOUDLY: the silent version of this skew is
+      // exactly how the stale-bundled-CLI incident stayed invisible. A rev is a
+      // content hash — it proves the two DIFFER, not which is older — and the stale
+      // side is just as often this marketplace-cached CLI as the hub, so name both
+      // fixes and assert no direction. Plain words, no raw hashes — the agent relays
+      // this line to a non-technical user.
+      const surface = j.localApp ? 'your SealMD app' : 'SealMD on this computer';
+      if (j.rev !== cliRev()) {   // any difference (incl. a hub too old to report `rev`) is skew
+        // sentence-initial position needs the capital; mid-sentence uses `surface` as-is
+        const surfaceCap = surface[0].toUpperCase() + surface.slice(1);
+        console.error(`⚠  ${surfaceCap} and this command are running different versions of SealMD. It still works, but recent fixes may be missing on one side — if something looks off, update both ${surface} and the seal-review plugin.`);
+      }
+      // open the hub's live page (its process owns it). SEAL_NO_OPEN suppresses the
+      // browser spawn so tests can assert the JSON without launching a browser.
+      if (!process.env.SEAL_NO_OPEN) {
+        const cmd = process.platform === 'darwin' ? ['open', [url]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : ['xdg-open', [url]];
+        try { spawn(cmd[0], cmd[1], { detached: true, stdio: 'ignore' }).unref(); } catch {}
+      }
+      console.error(`↪ Opened in ${surface} — comments on that page save automatically. Ask me here when you want the document changed.`);
+      out({ ok: true, action: 'start', mode: 'hub', url, sidecar: sp, hub_rev: j.rev || null, local_app: !!j.localApp });
+      return { adopted: true };
+    } catch { return failed; }   // handoff threw AFTER a hub was identified — say so honestly
+  } catch { return NO_HUB; }   // no hub answered /healthz — nothing (or a foreign server) on the port
 }
 
 // ---- mutation cores (no argv, no stdout; throw on error) -------------------
@@ -751,13 +921,33 @@ function coreReply(doc, { id, author, body, externalRef }) {
   writeSidecar(sp, r);
   return { cm, sp, r };
 }
+// Status machine: open -> addressed (agent fixed the doc, awaiting human
+// confirmation) -> resolved (human confirms) | open (human reopens). The direct
+// open -> resolved human path (dismiss) stays.
+const COMMENT_STATUSES = ['open', 'addressed', 'resolved'];
 function coreSetStatus(doc, { id, status }) {
   if (!id) throw new Error('id is required');
+  if (!COMMENT_STATUSES.includes(status)) throw new Error(`invalid status '${status}' — expected one of ${COMMENT_STATUSES.join('|')}`);
   const { sp, r } = loadSidecar(doc);
   const cm = findComment(r, id);
   cm.status = status;
   writeSidecar(sp, r);
   return { cm, sp, r };
+}
+// Record a "seen" marker for a viewer: the block ids of the doc as it stands now.
+// Powers the re-review delta — the next render highlights blocks whose id is NOT
+// in the viewer's marker ("N blocks changed since your last review").
+function coreSeen(doc, { viewer }) {
+  const who = String(viewer || '').trim();
+  if (!who) throw new Error('viewer is required');
+  const { sp, r } = loadSidecar(doc);
+  const md = normalizeMarkdown(readDoc(doc));
+  const infos = blockInfos(md);
+  // block_ids kept for backward compatibility (older readers); blocks carries the
+  // text+type the re-review delta pairs on (seenDelta / hosted computeSeenDelta parity).
+  r.state.seen = { ...(r.state.seen || {}), [who]: { content_hash: contentHash(md), block_ids: infos.map((b) => b.id), blocks: infos, at: nowISO() } };
+  writeSidecar(sp, r);
+  return { sp, r, viewer: who, blocks: infos.length };
 }
 // Phase-2 style preservation: make an inserted snippet adopt the document's own
 // Markdown style before it is spliced in, so an accepted suggestion can't smuggle
@@ -868,11 +1058,31 @@ function cmdSetStatus(status) {
   const html = regen(doc, r); maybeOpen(html);
   out({ ok: true, action: status === 'resolved' ? 'resolve' : 'reopen', id: cm.id, html });
 }
+// Agent marks a comment addressed after fixing the doc: optional --body note lands
+// on the thread (author 'agent') first, then the status flips to 'addressed' so the
+// human sees "Addressed by agent" and Confirms (resolve) or Reopens.
+function cmdAddress() {
+  const doc = docPath();
+  const id = arg('id');
+  const note = arg('body');
+  if (note) coreReply(doc, { id, author: 'agent', body: note });
+  const { cm, r } = coreSetStatus(doc, { id, status: 'addressed' });
+  const html = regen(doc, r); maybeOpen(html);
+  out({ ok: true, action: 'address', id: cm.id, html });
+}
 function cmdAccept() {
   const doc = docPath();
   const { cm, r } = coreAccept(doc, { id: arg('id') });
   const html = regen(doc, r); maybeOpen(html);
   out({ ok: true, action: 'accept', id: cm.id, content_hash: liveHash(doc), html });
+}
+// `seal seen --as "Name"` — the explicit "Mark as reviewed": records which blocks
+// this viewer has seen, so the next open highlights what changed since.
+function cmdSeen() {
+  const doc = docPath();
+  const { r, viewer, blocks } = coreSeen(doc, { viewer: arg('as') });
+  const html = regen(doc, r); maybeOpen(html);
+  out({ ok: true, action: 'seen', viewer, blocks, html });
 }
 function cmdRender() {
   const doc = docPath();
@@ -1100,31 +1310,133 @@ function generateRoleSummary(doc, role) {
     ...who,
     'Return ONLY one JSON object — no markdown fences, no prose before or after — with exactly these fields:',
     '{"lead":"...","key_decisions":[{"label":"...","value":"...","src":"blk-N"}],"relevant_sections":[{"section":"...","detail":"...","src":"blk-N"}],"needs_attention":["..."]}',
-    'Rules: lead opens with the decision THIS reader must make; key_decisions >= 3 (label = the decision, value = the substance, not a heading restatement); relevant_sections 3-6, each naming a real section and one line on what it means for this reader; needs_attention >= 2 concrete open questions for this reader.',
+    'This summary is worthless if it would read the same for a different role. Filter EVERYTHING through what THIS reader owns, decides, and would block the document for. Use the document\'s real numbers, thresholds, and names — never generic phrasing.',
+    'Rules:',
+    '- lead: one or two sentences naming the specific decision THIS reader must make and the few things in the doc that force it. State their stakes. It must NOT merely restate what the document proposes. BAD: "Approve the redesign to hit the 60% target." GOOD (CISO): "Decide whether to sign off on the reduced data-collection scope and the EU-residency claim before launch."',
+    '- key_decisions: at least 4. label = the decision or tradeoff this reader faces; value = the concrete substance PLUS why it matters to THIS role (the risk, cost, or consequence they own). The value must add information the label does not — never restate the label. If a value could be dropped without losing anything, it is wrong.',
+    '- relevant_sections: 3 to 6, each a real section title with one line on the consequence for THIS reader specifically — not a neutral description of the section.',
+    '- needs_attention: at least 4 sharp, concrete open questions THIS reader would raise — the gaps, unverified claims, and risks they are accountable for. Not generic ("what is the ROI?").',
     'src must be one of the block ids below — never invent one; omit src when no section fits.',
     'BLOCKS: ' + JSON.stringify(heads),
     'DOCUMENT:', md,
   ].join('\n');
+  const shape = (raw, from) => {
+    const s = String(raw); const a = s.indexOf('{'); const z = s.lastIndexOf('}');
+    if (a < 0 || z <= a) throw new Error(`${from} returned no JSON`);
+    let j; try { j = JSON.parse(s.slice(a, z + 1)); } catch (e) { throw new Error(`${from} returned invalid JSON: ${e.message}`); }
+    const bad = ['lead', 'key_decisions', 'relevant_sections', 'needs_attention']
+      .filter((k) => !j[k] || (Array.isArray(j[k]) && !j[k].length));
+    if (bad.length) throw new Error(`summary missing ${bad.join(', ')}`);
+    return { role, lead: j.lead, key_decisions: j.key_decisions,
+      relevant_sections: j.relevant_sections, needs_attention: j.needs_attention,
+      source_hash: liveHash(doc) };
+  };
+  // Preferred: a hosted AI key so the review page generates summaries with no CLI
+  // and no sign-in. Two shapes, both zero-dependency raw fetch (the plugin ships no
+  // runtime deps). Caveat vs the CLI path: no CLAUDE.md/memory context, prompt only.
+  //   SEAL_AI_KEY  → OpenAI-compatible chat completions (OpenRouter by default)
+  //   ANTHROPIC_API_KEY → Anthropic Messages API
+  // Cheap/free models (OpenRouter free tier) flake often: empty content, prose
+  // around the JSON, or a response truncated mid-object. Retry a few times before
+  // giving up — each attempt re-asks and shape() re-validates, so a good response
+  // on any attempt wins. Claude's own API is reliable enough not to need this.
+  const retrying = async (fn, tries) => {
+    let last;
+    for (let i = 0; i < tries; i++) {
+      try { return await fn(); } catch (e) { last = e; }
+      if (i < tries - 1) await new Promise((r) => setTimeout(r, 500 * (i + 1)));  // brief backoff
+    }
+    throw last;
+  };
+  // Per-attempt timeout is short (90s, override via SEAL_AI_TIMEOUT) BECAUSE we retry:
+  // 4 tries + backoff stays under ~6 min instead of 4×4min=16min if a flaky free
+  // model stalls every attempt. The spinner should give up in minutes, not forever.
+  if (process.env.SEAL_AI_KEY) return retrying(() => openaiRoleSummary(prompt).then((text) => shape(text, 'AI')), 4);
+  if (process.env.ANTHROPIC_API_KEY) return apiRoleSummary(prompt).then((text) => shape(text, 'Claude API'));
   return new Promise((resolve, reject) => {
     // cwd = doc's directory so the claude CLI loads THAT project's CLAUDE.md and
     // memory — this is where the person knowledge comes from.
     execFile('claude', ['-p', prompt], { cwd: dirname(doc), timeout: 240000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout) => {
       if (err) {
         return reject(new Error(err.code === 'ENOENT'
-          ? 'claude CLI not found on PATH — paste the /sealmd:seal-role command into your AI session instead'
-          : `claude CLI failed: ${String(err.message || err).slice(0, 200)}`));
+          ? 'no AI configured for summaries — set SEAL_AI_KEY (any OpenAI-compatible key) or ANTHROPIC_API_KEY'
+          : `summary generation failed: ${String(err.message || err).slice(0, 200)}`));
       }
-      const s = String(stdout); const a = s.indexOf('{'); const z = s.lastIndexOf('}');
-      if (a < 0 || z <= a) return reject(new Error('claude returned no JSON'));
-      let j; try { j = JSON.parse(s.slice(a, z + 1)); } catch (e) { return reject(new Error(`claude returned invalid JSON: ${e.message}`)); }
-      const bad = ['lead', 'key_decisions', 'relevant_sections', 'needs_attention']
-        .filter((k) => !j[k] || (Array.isArray(j[k]) && !j[k].length));
-      if (bad.length) return reject(new Error(`summary missing ${bad.join(', ')}`));
-      resolve({ role, lead: j.lead, key_decisions: j.key_decisions,
-        relevant_sections: j.relevant_sections, needs_attention: j.needs_attention,
-        source_hash: liveHash(doc) });
+      try { resolve(shape(stdout, 'claude')); } catch (e) { reject(e); }
     });
   });
+}
+
+// Direct Messages API call for role summaries. Adaptive thinking + a JSON output
+// schema so the response is guaranteed parseable. Model overridable via SEAL_AI_MODEL.
+const SUMMARY_SCHEMA = (() => {
+  const srcItem = (extra) => ({ type: 'object', additionalProperties: false,
+    required: Object.keys(extra), properties: { ...extra, src: { type: 'string' } } });
+  return {
+    type: 'object', additionalProperties: false,
+    required: ['lead', 'key_decisions', 'relevant_sections', 'needs_attention'],
+    properties: {
+      lead: { type: 'string' },
+      key_decisions: { type: 'array', items: srcItem({ label: { type: 'string' }, value: { type: 'string' } }) },
+      relevant_sections: { type: 'array', items: srcItem({ section: { type: 'string' }, detail: { type: 'string' } }) },
+      needs_attention: { type: 'array', items: { type: 'string' } },
+    },
+  };
+})();
+// OpenAI-compatible chat completions (OpenRouter, or any base via SEAL_AI_BASE_URL).
+// No JSON-schema enforcement here — the prompt already demands one JSON object and
+// shape() extracts it, so this stays provider-agnostic.
+async function openaiRoleSummary(prompt) {
+  const base = (process.env.SEAL_AI_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/$/, '');
+  const res = await fetch(base + '/chat/completions', {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer ' + process.env.SEAL_AI_KEY,
+      'content-type': 'application/json',
+      'x-title': 'SealMD',
+    },
+    body: JSON.stringify({
+      model: process.env.SEAL_AI_MODEL || 'openai/gpt-4o',
+      // 3000 truncated the larger role summaries mid-JSON on cheap models; 4000
+      // covers the biggest we saw with headroom. Override via SEAL_AI_MAX_TOKENS.
+      max_tokens: parseInt(process.env.SEAL_AI_MAX_TOKENS || '4000', 10),
+      // ask for a JSON object; most OpenRouter models honor it and it sharply cuts
+      // the "prose around the JSON" failures. Ignored models still work (shape()
+      // extracts the object either way), so it's a safe provider-agnostic hint.
+      response_format: { type: 'json_object' },
+      messages: [{ role: 'user', content: prompt }],
+    }),
+    signal: AbortSignal.timeout(parseInt(process.env.SEAL_AI_TIMEOUT || '90000', 10)),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`AI ${res.status}: ${String(j?.error?.message || 'request failed').slice(0, 200)}`);
+  const text = j?.choices?.[0]?.message?.content || '';
+  if (!text) throw new Error('AI returned no text');
+  return text;
+}
+async function apiRoleSummary(prompt) {
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'x-api-key': process.env.ANTHROPIC_API_KEY,
+      'anthropic-version': '2023-06-01',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: process.env.SEAL_AI_MODEL || 'claude-opus-4-8',
+      max_tokens: 16000,
+      thinking: { type: 'adaptive' },
+      output_config: { format: { type: 'json_schema', schema: SUMMARY_SCHEMA } },
+      messages: [{ role: 'user', content: prompt }],
+    }),
+    signal: AbortSignal.timeout(240000),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`Claude API ${res.status}: ${String(j?.error?.message || 'request failed').slice(0, 200)}`);
+  if (j.stop_reason === 'refusal') throw new Error('Claude API declined this request');
+  const text = (j.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+  if (!text) throw new Error('Claude API returned no text');
+  return text;
 }
 
 // One-shot: add src="blk-N" to existing summary points that lack it, matching
@@ -1165,6 +1477,7 @@ function coreCommit(doc, { message, push, resetBaseline } = {}) {
   if (!existsSync(sp)) throw new Error('no review file — run init first');
   const files = [doc, sp];
   const sj = summaryFilePath(doc); if (existsSync(sj)) files.push(sj);
+  const pj = prereviewFilePath(doc); if (existsSync(pj)) files.push(pj);
   const rel = files.map((f) => { try { return relative(git.root, realpathSync(f)); } catch { return f; } });
   const G = (args) => execFileSync('git', args, { cwd: git.root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   G(['add', '--', ...rel]);
@@ -1527,17 +1840,40 @@ function cmdPending() {
   const doc = docPath();
   const rp = requestsPath(doc);
   const roles = readSummaryRoles(doc);
+  const preRoles = readPrereviewRoles(doc);
   const pending = []; const seen = new Set();
+  const pendingPre = [];
+  // Pre-review lines are aggregated (not first-seen-wins) so a later regenerate line for a
+  // role that also has an earlier plain request still carries its regenerate flag.
+  const preReq = new Map(); // role(lower) -> { role, regenerate }
   if (existsSync(rp)) {
     for (const line of readFileSync(rp, 'utf8').split('\n')) {
       if (!line.trim()) continue;
       let q; try { q = JSON.parse(line); } catch { continue; }
       const role = (q.role || '').trim(); if (!role) continue;
-      const k = role.toLowerCase(); if (seen.has(k)) continue; seen.add(k);
+      const k = role.toLowerCase();
+      // pre-review requests carry kind:'prereview'; plain lines stay summary
+      // requests, so the existing `pending` shape is untouched.
+      if (q.kind === 'prereview') {
+        const prev = preReq.get(k);
+        preReq.set(k, { role: prev ? prev.role : role, regenerate: (prev && prev.regenerate) || !!q.regenerate });
+        continue;
+      }
+      if (seen.has(k)) continue; seen.add(k);
       if (!findRole(roles, role)) pending.push(role);     // not yet generated (fuzzy)
     }
+    // A pre-review role is pending when it has no findings yet, OR a regenerate was asked
+    // and the stored findings are still stale (source_hash != the live doc) — so a missed
+    // live prereview_request event can't strand a regenerate. Once the agent regenerates
+    // (findings re-pinned to the live hash), the role drops out, so a persisted
+    // regenerate line never keeps the role perpetually pending.
+    const live = liveHash(doc);
+    for (const { role, regenerate } of preReq.values()) {
+      const existing = findRole(preRoles, role);
+      if (!existing || (regenerate && existing.source_hash !== live)) pendingPre.push(role);
+    }
   }
-  out({ ok: true, action: 'pending', pending, doc });
+  out({ ok: true, action: 'pending', pending, pending_prereviews: pendingPre, doc });
 }
 
 // Write/replace a role-tailored summary into <doc>.seal.summary.json. The AI
@@ -1562,6 +1898,46 @@ function cmdSummary() {
   // re-render so the static page reflects the new role too
   let html = null; try { const { r } = loadSidecar(doc); html = regen(doc, r); } catch {}
   out({ ok: true, action: 'summary', role, file: sp, html });
+}
+
+// Write/replace AI pre-review findings for a role into <doc>.seal.prereview.json.
+// The agent calls this in response to a `prereview_request` event (or proactively).
+// Validation is fail-loud: unknown severity or a missing title aborts; findings
+// are capped at PREREVIEW_MAX; a src that names no real block is dropped so the
+// panel never renders a broken jump target.
+const PREREVIEW_SEVERITIES = ['blocker', 'warn', 'note'];
+const PREREVIEW_MAX = 12;
+function shapePrereviewFindings(body, doc) {
+  const list = Array.isArray(body) ? body : Array.isArray(body && body.findings) ? body.findings : null;
+  if (!list) throw new Error('pre-review JSON must be {"findings":[{severity,title,detail,src?}]}');
+  const ids = new Set(markdownBlocks(readDoc(doc)).map((b) => b.blk));
+  const out = [];
+  for (const f of list) {
+    if (!f || typeof f !== 'object') throw new Error('each finding must be an object {severity,title,detail,src?}');
+    const severity = String(f.severity || '').trim().toLowerCase();
+    if (!PREREVIEW_SEVERITIES.includes(severity)) throw new Error(`finding severity must be one of ${PREREVIEW_SEVERITIES.join('/')} — got "${f.severity}"`);
+    const title = String(f.title || '').trim();
+    if (!title) throw new Error('each finding needs a non-empty title');
+    const finding = { severity, title, detail: String(f.detail || '').trim() };
+    const src = String(f.src || '').trim();
+    if (src && ids.has(src)) finding.src = src;
+    out.push(finding);
+  }
+  return out.slice(0, PREREVIEW_MAX);
+}
+function cmdPrereview() {
+  const doc = docPath();
+  const role = arg('role'); if (!role) die('--role "<label>" is required');
+  let raw = arg('json');
+  if (!raw && arg('file')) raw = readFileSync(arg('file'), 'utf8');
+  if (!raw && !process.stdin.isTTY) { try { raw = readFileSync(0, 'utf8'); } catch {} }
+  if (!raw) die('provide the findings as --file <json>, --json "<...>", or on stdin');
+  let body; try { body = JSON.parse(raw); } catch (e) { die(`pre-review JSON invalid: ${e.message}`); }
+  let findings; try { findings = shapePrereviewFindings(body, doc); } catch (e) { die(String(e.message || e)); }
+  const roleObj = { role, findings, source_hash: liveHash(doc) };
+  const pp = upsertPrereviewRole(doc, roleObj);
+  let html = null; try { const { r } = loadSidecar(doc); html = regen(doc, r); } catch {}
+  out({ ok: true, action: 'prereview', role, findings: findings.length, file: pp, html });
 }
 
 // ---- serve: loopback live review (the page writes the sidecar) -------------
@@ -1701,7 +2077,9 @@ function cmdServe() {
       // Only another loopback-served page can produce it (a hostile INTERNET page is
       // always cross-site), and mutations still require the session token.
       if (!originOk(req) || (sfs && sfs !== 'same-origin' && sfs !== 'same-site' && sfs !== 'none')) return J(res, 403, { ok: false, error: 'cross-site request blocked' });
-      if (req.method !== 'GET' && req.headers['x-seal-token'] !== SESSION_TOKEN) return J(res, 403, { ok: false, error: 'missing or invalid session token' });
+      // /api/closing is exempt from the token gate: it's fired via sendBeacon (which
+      // cannot set headers), mutates nothing, and only emits a "browser closed" hint.
+      if (req.method !== 'GET' && url.pathname !== '/api/closing' && req.headers['x-seal-token'] !== SESSION_TOKEN) return J(res, 403, { ok: false, error: 'missing or invalid session token' });
       if (req.method === 'GET' && url.pathname === '/') {
         const { r } = loadSidecar(doc);
         const html = buildPage(doc, r, { mode: 'serve', token: SESSION_TOKEN });
@@ -1718,12 +2096,20 @@ function cmdServe() {
       if (req.method === 'GET' && url.pathname === '/api/presence') {
         return J(res, 200, { ok: true, open: pageOpen(), since_ms: lastClientPollMs ? Date.now() - lastClientPollMs : null });
       }
+      // raw markdown for the in-page doc editor (loopback + same-site gated like every route)
+      if (req.method === 'GET' && url.pathname === '/api/rawdoc') {
+        return J(res, 200, { ok: true, markdown: readDoc(doc), hash: liveHash(doc) });
+      }
       if (req.method === 'GET' && url.pathname === '/api/state') {
         lastClientPollMs = Date.now();   // the page is polling → it's open
         const { r } = loadSidecar(doc);
-        // summary_sig changes when a role brief is (re)generated, so the page reloads
-        // to show it even though the DOC hash is unchanged.
-        const sumSig = (() => { try { return contentHash(readFileSync(summaryFilePath(doc), 'utf8')); } catch { return ''; } })();
+        // summary_sig changes when a role brief OR a pre-review is (re)generated,
+        // so the page reloads to show it even though the DOC hash is unchanged.
+        const sumSig = (() => {
+          const readOr = (p) => { try { return readFileSync(p, 'utf8'); } catch { return ''; } };
+          const s = readOr(summaryFilePath(doc)), p = readOr(prereviewFilePath(doc));
+          return (s || p) ? contentHash(s + '\n--\n' + p) : '';
+        })();
         return J(res, 200, { ok: true, comments: r.comments.length, auto_commit: AUTO_COMMIT, hash: liveHash(doc), summary_sig: sumSig });
       }
       // commit + push the review from the page
@@ -1872,6 +2258,14 @@ function cmdServe() {
         return J(res, 200, hit ? { ok: true, status: 'ready', role: hit.role, summary: hit }
           : { ok: true, status: 'none', role: want, available: roles.map((r) => r.role) });
       }
+      // AI pre-review: poll for a role's stored findings
+      if (req.method === 'GET' && url.pathname === '/api/prereview') {
+        const roles = readPrereviewRoles(doc);
+        const want = url.searchParams.get('role') || '';
+        const hit = findRole(roles, want);
+        return J(res, 200, hit ? { ok: true, status: 'ready', role: hit.role, findings: hit.findings, source_hash: hit.source_hash }
+          : { ok: true, status: 'none', role: want, available: roles.map((r) => r.role) });
+      }
       if (req.method === 'POST') {
         const body = await readBody(req);
         // ponytail: no sidecar lock — every core* mutator is synchronous (load→mutate→
@@ -1894,6 +2288,13 @@ function cmdServe() {
         } else if (url.pathname === '/api/reopen') {
           const { cm } = coreSetStatus(doc, { id: body.id, status: 'open' }); result = { ok: true, id: cm.id };
           emitEvent({ type: 'reopen', id: cm.id, doc }); autoCommitFire();
+        } else if (url.pathname === '/api/address') {
+          const { cm } = coreSetStatus(doc, { id: body.id, status: 'addressed' }); result = { ok: true, id: cm.id };
+          emitEvent({ type: 'address', id: cm.id, doc, hint: 'agent marked a comment addressed — awaiting human confirmation' }); autoCommitFire();
+        } else if (url.pathname === '/api/seen') {
+          const s = coreSeen(doc, { viewer: body.viewer });
+          result = { ok: true, viewer: s.viewer, blocks: s.blocks };
+          emitEvent({ type: 'seen', viewer: s.viewer, doc }); autoCommitFire();
         } else if (url.pathname === '/api/accept') {
           const { cm } = coreAccept(doc, { id: body.id });
           result = { ok: true, id: cm.id, content_hash: liveHash(doc) };
@@ -1921,6 +2322,17 @@ function cmdServe() {
           try { appendFileSync(requestsPath(doc), JSON.stringify({ role: want, at: nowISO() }) + '\n'); } catch {}
           emitEvent({ type: 'summary_request', role: want, doc, hint: `ACTION: generate a role-tailored summary for "${want}" and run: seal summary --in ${doc} --role "${want}" --file <json>` });
           return J(res, 200, { ok: true, status: 'generating', role: want });
+        } else if (url.pathname === '/api/prereview') {
+          // request an AI pre-review; if not stored, ask the AI console (event) to generate it
+          const roles = readPrereviewRoles(doc);
+          const want = (body.role || '').trim();
+          const hit = findRole(roles, want);
+          if (hit && !body.regenerate) return J(res, 200, { ok: true, status: 'ready', role: hit.role, findings: hit.findings });
+          const role = hit ? hit.role : want;
+          // durable queue (kind:'prereview' keeps summary drainers untouched)
+          try { appendFileSync(requestsPath(doc), JSON.stringify({ kind: 'prereview', role, at: nowISO(), ...(body.regenerate ? { regenerate: true } : {}) }) + '\n'); } catch {}
+          emitEvent({ type: 'prereview_request', role, doc, hint: `ACTION: pre-review this doc for the "${role}" role — findings [{severity:blocker|warn|note,title,detail,src:"blk-N"}] for gaps, undefined terms, unresolved TODOs, contradictions — then run: seal prereview --in ${doc} --role "${role}" --file <findings.json>` });
+          return J(res, 200, { ok: true, status: 'generating', role });
         } else { return J(res, 404, { ok: false, error: 'unknown route' }); }
         return J(res, 200, result);
       }
@@ -1965,7 +2377,7 @@ function cmdServe() {
         try {
           if (ffMergeFromUpstream(doc)) {
             const h = liveHash(doc);
-            emitEvent({ type: 'doc_synced', doc, content_hash: h, hint: 'doc updated from GitHub — the role summary/brief is now stale; regenerate with `seal summary` (or /seal-role)' });
+            emitEvent({ type: 'doc_synced', doc, content_hash: h, hint: 'doc updated from GitHub — the role summary/brief is now stale; regenerate it from the role menu' });
           }
         } catch { /* skip */ }
         // 2) pull the PR COMMENTS into the sidecar
@@ -1990,11 +2402,12 @@ function cmdStatus() {
   const live = contentHash(md);
   const comments = r.comments.map((cm) => ({ ...cm, anchor_status: resolveAnchor(cm.anchor, md) }));
   const open = comments.filter((cm) => cm.status === 'open');
+  const addressed = comments.filter((cm) => cm.status === 'addressed');
   const unanchored = comments.filter((cm) => cm.anchor && cm.anchor_status !== 'here');
   const summary = {
     ok: true, action: 'status', title: r.document.title, source: r.document.source,
     content_hash: live,
-    comments: { total: comments.length, open: open.length, resolved: comments.length - open.length },
+    comments: { total: comments.length, open: open.length, addressed: addressed.length, resolved: comments.length - open.length - addressed.length },
     unanchored_comments: unanchored.length,
     html: htmlPath(doc),
   };
@@ -2002,7 +2415,7 @@ function cmdStatus() {
   const L = [];
   L.push(`${c('1', '📄 ' + summary.title)}  ${c('2', '(' + summary.source + ')')}`);
   L.push(`   hash ${c('2', SHORT(live))}`);
-  L.push(`   comments: ${c('1', open.length)} open / ${comments.length} total`);
+  L.push(`   comments: ${c('1', open.length)} open${addressed.length ? ` / ${addressed.length} addressed (awaiting confirmation)` : ''} / ${comments.length} total`);
   for (const cm of open) {
     const tag = cm.anchor_status === 'unanchored' ? c('33', '⚠ context changed') : cm.anchor ? c('32', 'anchored') : c('2', 'doc-level');
     L.push(`     ${c('2', cm.id)} [${cm.author}] ${tag}  ${cm.body.replace(/\n/g, ' ').slice(0, 56)}${cm.body.length > 56 ? '…' : ''}`);
@@ -2101,13 +2514,16 @@ const GAL_ICN = {
   search: '<svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4-4"/></svg>',
   sun: '<svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg>',
   moon: '<svg class="icon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>',
+  github: '<svg class="icon" viewBox="0 0 24 24"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.9a3.4 3.4 0 0 0-.9-2.6c3-.3 6.2-1.5 6.2-6.7A5.2 5.2 0 0 0 20 4.8 4.9 4.9 0 0 0 19.9 1S18.7.7 16 2.5a13.4 13.4 0 0 0-7 0C6.3.7 5.1 1 5.1 1A4.9 4.9 0 0 0 5 4.8a5.2 5.2 0 0 0-1.4 3.6c0 5.2 3.2 6.4 6.2 6.7A3.4 3.4 0 0 0 9 17.7V22"/></svg>',
+  file: '<svg class="icon" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>',
+  link: '<svg class="icon" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></svg>',
 };
 function galleryBadge(e) {
   if (e.status === 'approved') return `<span class="badge approved">${GAL_ICN.check}Approved</span>`;
   if (e.status === 'draft' && !e.total) return '<span class="badge draft">Draft</span>';
   return '<span class="badge review">In review</span>';
 }
-function buildGalleryPage(entries, root, outFile, { bundle = false, serve = false, liveLinks = false, hubPort = 4400 } = {}) {
+function buildGalleryPage(entries, root, outFile, { bundle = false, serve = false, liveLinks = false, hubPort = 4400, app = false } = {}) {
   // realpath both sides: /tmp vs /private/tmp style symlinks otherwise yield
   // relative links that resolve to nowhere.
   const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
@@ -2139,30 +2555,51 @@ function buildGalleryPage(entries, root, outFile, { bundle = false, serve = fals
       ${snap}
     </div>`;
     const dataTitle = escapeHtml(e.title.toLowerCase());
+    // state key drives the gallery filter strip (mirrors galleryBadge)
+    const cardState = e.status === 'approved' ? 'approved' : (e.status === 'draft' && !e.total ? 'draft' : 'review');
+    const D = `data-title="${dataTitle}" data-state="${cardState}" data-open="${e.open > 0 ? 1 : 0}"`;
     // serve mode: EVERY card opens live (the hub starts a `seal serve` on demand
     // and redirects) — a missing review.html is irrelevant, serve renders live.
-    if (serve) return `<a class="doc" href="/open/${idx}" data-title="${dataTitle}">${body}</a>`;
-    if (!e.html) return `<div class="doc dead" data-title="${dataTitle}">${body}</div>`;
-    if (live) return `<a class="doc" href="http://127.0.0.1:${hubPort}/open/${idx}" target="_blank" rel="noopener" data-title="${dataTitle}">${body}</a>`;
+    if (serve) return `<a class="doc" href="/open/${idx}" ${D}>${body}</a>`;
+    if (!e.html) return `<div class="doc dead" ${D}>${body}</div>`;
+    if (live) return `<a class="doc" href="http://127.0.0.1:${hubPort}/open/${idx}" target="_blank" rel="noopener" ${D}>${body}</a>`;
     // bundle mode: the review pages ride inside this file, so a card opens an
     // overlay iframe instead of navigating to a sibling file that won't exist
     // wherever the bundle lands (claude.ai artifact, email attachment, …).
     return bundle
-      ? `<a class="doc" href="#" data-doc="${e.embedIndex}" data-doc-title="${escapeHtml(e.title)}" data-title="${dataTitle}">${body}</a>`
-      : `<a class="doc" href="${escapeHtml(rel(e.html))}" data-title="${dataTitle}">${body}</a>`;
+      ? `<a class="doc" href="#" data-doc="${e.embedIndex}" data-doc-title="${escapeHtml(e.title)}" ${D}>${body}</a>`
+      : `<a class="doc" href="${escapeHtml(rel(e.html))}" ${D}>${body}</a>`;
   }).join('\n');
+  // filter strip counts (only render a tab when it has ≥1 doc; hosted-style .seg)
+  const nAll = entries.length;
+  const nReview = entries.filter((e) => !(e.status === 'approved') && !(e.status === 'draft' && !e.total)).length;
+  const nOpen = entries.filter((e) => e.open > 0).length;
+  const nDraft = entries.filter((e) => e.status === 'draft' && !e.total).length;
+  const nApproved = entries.filter((e) => e.status === 'approved').length;
+  const segBtn = (f, label, n, on) => n ? `<button data-f="${f}"${on ? ' class="on"' : ''} role="tab" aria-selected="${on ? 'true' : 'false'}">${label}${n < nAll ? `<span class="cnt">${n}</span>` : ''}</button>` : '';
+  const filterStrip = (nReview && nDraft) || nOpen || nApproved
+    ? `<div class="seg" id="galfilter" role="tablist" aria-label="Filter documents">${segBtn('all', 'All', nAll, true)}${segBtn('review', 'In review', nReview, false)}${segBtn('open', 'Open comments', nOpen, false)}${segBtn('draft', 'Draft', nDraft, false)}${segBtn('approved', 'Approved', nApproved, false)}</div>`
+    : '';
   const embeds = bundle
     ? entries.filter((e) => e.embed != null).map((e, i) =>
         `<script type="application/json" class="embedded-doc" id="doc-${i}">${JSON.stringify(e.embed).replace(/</g, '\\u003c')}</script>`).join('\n')
     : '';
-  const empty = `<div class="empty">No reviews found under <code>${escapeHtml(root)}</code>.<div class="empty-cta"><span>Start one with <code>seal &lt;doc.md&gt;</code> (or /sealmd in Claude Code) and it shows up here.</span></div></div>`;
+  // First-run teaching moment: three cards that ARE the product explanation. A
+  // non-technical user should leave this screen knowing the whole loop.
+  const empty = `<div class="empty"><section class="teach" aria-label="How SealMD works">
+    <div class="teach-card"><div class="teach-n" aria-label="Step 1">1</div><h3 class="teach-title">A document gets written</h3><span>You, or your AI agent, write plain Markdown — a PRD, a spec, a proposal.</span></div>
+    <div class="teach-card"><div class="teach-n" aria-label="Step 2">2</div><h3 class="teach-title">It shows up here</h3><span>${app
+      ? 'Click <b>New document</b> above (or ask your agent to review a doc) and it appears as a card.'
+      : 'Ask your agent to review a doc and it appears as a card.'}</span></div>
+    <div class="teach-card"><div class="teach-n" aria-label="Step 3">3</div><h3 class="teach-title">People review it</h3><span>Comments, suggested edits, and role summaries — saved in a small file right next to the document.</span></div>
+  </section><div class="empty-cta"><span>Nothing here yet — looking in <code>${escapeHtml(root)}</code>. Reload after starting a review.</span></div></div>`;
   const dirName = basename(root) || root;
   return `<!DOCTYPE html><html lang="en" data-theme="dark"><head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#5266eb">
 <link rel="icon" type="image/svg+xml" href="${FAVICON_HREF}">
-<title>Seal — Documents</title>
-<script>(function(){var t='dark';try{t=localStorage.getItem('seal-theme')||t;}catch(e){}
+<title>SealMD — Documents</title>
+<script>(function(){var t='dark';try{var m=document.cookie.match(/(?:^|; )seal-theme=(dark|light)/);t=(m&&m[1])||localStorage.getItem('seal-theme')||t;}catch(e){}
 // set via JS, not only the <html> attribute: hosts that re-wrap this page in
 // their own skeleton (claude.ai artifacts) drop attributes on the outer <html>
 document.documentElement.setAttribute('data-theme',t);})();</script>
@@ -2179,8 +2616,6 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
   header.top .row{display:flex;align-items:center;gap:12px;padding:8px 16px;flex-wrap:wrap}
   .logo{display:flex;align-items:center;gap:8px;font-weight:600;font-size:16px;color:var(--ink);letter-spacing:-.01em}
   .seal-mark{display:inline-flex;color:var(--seal)} .seal-mark svg{width:28px;height:22px;display:block}
-  .wschip{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-soft);font-weight:500;background:var(--fill);border:1px solid var(--line);padding:5px 10px;border-radius:var(--r-md);max-width:280px}
-  .wschip .t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-mono);font-size:12px}
   .spacer{flex:1}
   .iconbtn{width:34px;height:34px;padding:0;border-radius:var(--r-md);border:1px solid var(--line);background:var(--fill);color:var(--ink-soft);display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
   .iconbtn:hover{background:var(--fill-strong)}
@@ -2194,7 +2629,13 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
   .btn{border:0;border-radius:var(--r-md);padding:8px 13px;font-size:13px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:7px;transition:background var(--t-fast) var(--ease)}
   .btn .icon{width:15px;height:15px}
   .btn.primary{background:var(--seal);color:var(--on-accent)} .btn.primary:hover{background:var(--seal-press)}
+  .btn.ghost{background:var(--fill);color:var(--ink-soft);border:1px solid var(--line-strong)} .btn.ghost:hover{background:var(--fill-strong)}
   .newwrap{position:relative}
+  .newpop input{width:100%;border:1px solid var(--line-strong);border-radius:var(--r-sm);background:var(--input-fill);color:var(--ink);font-size:12.5px;font-family:var(--font-mono);padding:8px 10px;outline:0;margin-bottom:9px}
+  .newpop input:focus{border-color:var(--seal)}
+  .newpop .np-err{font-size:11.5px;color:var(--amber);margin-bottom:9px}
+  .newpop .npchoice{width:100%;justify-content:center}
+  .newpop .np-or{font-size:11px;font-weight:600;letter-spacing:.03em;text-transform:uppercase;color:var(--muted);margin:12px 0 9px;text-align:center}
   .newpop{position:absolute;right:0;top:calc(100% + 8px);min-width:340px;background:var(--paper);border:1px solid var(--line-strong);border-radius:var(--r-md);box-shadow:var(--shadow-pop);padding:14px;z-index:80;text-align:left}
   .np-title{font-size:13px;font-weight:600;margin-bottom:10px}
   .np-row{display:flex;align-items:center;gap:10px;margin-bottom:8px;font-size:12.5px}
@@ -2202,6 +2643,12 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
   .np-k{font-size:11.5px;font-weight:600;color:var(--muted);min-width:82px}
   .np-hint{font-size:11.5px;color:var(--muted);margin-top:10px}
   .toolrow{display:flex;align-items:center;gap:10px;margin:20px 0 8px}
+  /* filter tabs — hosted gallery .seg parity */
+  .seg{display:inline-flex;background:var(--fill,var(--panel));border:1px solid var(--line);border-radius:var(--r-md);padding:3px}
+  .seg button{border:0;background:transparent;padding:6px 13px;border-radius:var(--r-sm);font-size:13px;color:var(--muted);cursor:pointer;font-weight:500;font-family:inherit;display:inline-flex;align-items:center;gap:6px}
+  .seg button.on{background:var(--thumb,var(--paper));color:var(--ink);box-shadow:var(--shadow-soft,0 0 2px rgba(175,178,206,.5))}
+  .seg button:hover:not(.on){color:var(--ink-soft)}
+  .seg button .cnt{font-size:11px;background:var(--seal-soft);color:var(--seal-ink);border-radius:var(--r-pill);padding:0 6px;font-weight:600}
   .search{flex:1;max-width:280px;margin-left:auto;display:flex;align-items:center;gap:7px;background:var(--input-fill);border:1px solid var(--line-strong);border-radius:var(--r-md);padding:7px 11px}
   .search:focus-within{border-color:var(--seal)}
   .search input{border:0;outline:0;background:transparent;color:var(--ink);font-size:13px;width:100%;font-family:inherit}
@@ -2233,6 +2680,11 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
   .askline.warn{color:var(--amber)}
   .empty{text-align:center;padding:34px;color:var(--muted);font-size:13px;border:1px dashed var(--line-strong);border-radius:var(--r-lg)}
   .empty-cta{margin-top:16px;display:flex;flex-direction:column;align-items:center;gap:8px}
+  .teach{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;text-align:left}
+  .teach-card{flex:1 1 180px;max-width:240px;padding:16px;border:1px solid var(--line);border-radius:var(--r-lg);display:flex;flex-direction:column;gap:6px;font-size:13px}
+  .teach-card .teach-title{margin:0;font-size:13px;font-weight:600;color:var(--ink)}
+  .teach-card span{color:var(--muted);line-height:1.45}
+  .teach-n{width:22px;height:22px;border-radius:50%;background:var(--seal);color:var(--on-accent);display:grid;place-items:center;font-size:12px;font-weight:700}
   .empty-cta span{font-size:12px;color:var(--muted);max-width:52ch}
   .hidden{display:none !important}
   .viewer{position:fixed;inset:0;z-index:100;background:var(--app);display:flex;flex-direction:column}
@@ -2253,29 +2705,35 @@ document.documentElement.setAttribute('data-theme',t);})();</script>
 <header class="top">
   <div class="row">
     <span class="logo"><span class="seal-mark">${SEAL_SVG}</span> Seal</span>
-    <span class="wschip" title="${escapeHtml(root)}"><span class="t">${escapeHtml(dirName)}</span></span>
     <div class="spacer"></div>
+    ${serve ? `<button class="btn ghost" type="button" id="galconnect" title="Connect your sealmd.net account so public share links mint in one click" hidden>${GAL_ICN.link}Connect sealmd.net</button>` : ''}
     <button class="iconbtn" type="button" title="Toggle theme"
-      onclick="(function(){var r=document.documentElement;var t=r.getAttribute('data-theme')==='dark'?'light':'dark';r.setAttribute('data-theme',t);try{localStorage.setItem('seal-theme',t);}catch(e){}})()"><span class="thi thi-moon">${GAL_ICN.moon}</span><span class="thi thi-sun">${GAL_ICN.sun}</span></button>
+      onclick="(function(){var r=document.documentElement;var t=r.getAttribute('data-theme')==='dark'?'light':'dark';r.setAttribute('data-theme',t);try{document.cookie='seal-theme='+t+';path=/;max-age=31536000';localStorage.setItem('seal-theme',t);}catch(e){}})()"><span class="thi thi-moon">${GAL_ICN.moon}</span><span class="thi thi-sun">${GAL_ICN.sun}</span></button>
   </div>
 </header>
 <main>
   <div class="pagehead">
     <div><h1>Documents</h1><div class="sub">${serve
-      ? `Live reviews under <code>${escapeHtml(root)}</code> — a card opens its review server (edits save to the sidecar).`
-      : `Local reviews under <code>${escapeHtml(root)}</code> — refresh with <code>seal gallery</code>.`}</div></div>
+      ? `Live reviews under <code>${escapeHtml(root)}</code> — click a card to open its live review page; comments save to the review file next to the document.`
+      : `Local reviews under <code>${escapeHtml(root)}</code> — a snapshot of what was on disk when this page was built.`}</div></div>
     <div class="spacer"></div>
     <div class="newwrap">
       <button class="btn primary" type="button" id="newdoc" aria-haspopup="true" aria-expanded="false">${GAL_ICN.plus}New document</button>
       <div class="newpop" id="newpop" hidden>
-        <div class="np-title">Start a review on any Markdown file</div>
-        <div class="np-row"><span class="np-k">Claude Code</span><code>/sealmd new your-doc.md</code></div>
-        <div class="np-row"><span class="np-k">CLI</span><code>seal your-doc.md</code></div>
-        <div class="np-hint">Then rerun <code>seal gallery</code> and it appears here.</div>
+        ${app
+          ? `<button class="btn ghost npchoice" type="button" id="newlocal">${GAL_ICN.file}Choose a Markdown file…</button>`
+          : `<div class="np-title">Start a review on a local file</div><div class="np-row"><span class="np-k">CLI</span><code>seal your-doc.md</code></div>`}
+        ${serve
+          ? `<div class="np-or">or open one from GitHub</div>
+             <input id="ghurl" type="url" spellcheck="false" placeholder="https://github.com/owner/repo/blob/main/doc.md">
+             <div class="np-err" id="gherr" hidden></div>
+             <button class="btn primary npchoice" type="button" id="ghgo">${GAL_ICN.github}Open from GitHub</button>
+             <div class="np-hint">Public repos and gists. Saved under this folder, then reviewed locally.</div>`
+          : `<div class="np-hint">Then rerun <code>seal gallery</code> and it appears here.</div>`}
       </div>
     </div>
   </div>
-  ${entries.length ? `<div class="toolrow"><div class="search">${GAL_ICN.search}<input id="q" type="search" placeholder="Search documents…" autocomplete="off"></div></div>` : ''}
+  ${entries.length ? `<div class="toolrow">${filterStrip}<div class="search">${GAL_ICN.search}<input id="q" type="search" placeholder="Search documents…" autocomplete="off"></div></div>` : ''}
   <div class="section">
     <div class="shead"><h2>All documents in ${escapeHtml(dirName)}</h2><span class="n">${entries.length}</span><span class="hint">every *.seal.md review under this folder</span></div>
     ${entries.length ? `<div class="grid">\n${cards}\n</div>` : empty}
@@ -2303,19 +2761,74 @@ ${bundle ? `<div class="viewer" id="viewer" hidden>
         viewer.hidden = false; document.body.style.overflow='hidden';
       });
     }
+    // New document: one popover with two entry points (matches sealmd.net) —
+    // "Choose a file…" (native picker, desktop app only) and "From GitHub" (URL box
+    // → POST /api/new, works in the app and a plain browser hitting the hub).
+    var nativeNew = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.seal;
     var nb = document.getElementById('newdoc'), np = document.getElementById('newpop');
     if(nb && np){
-      nb.addEventListener('click', function(e){ e.stopPropagation(); var show = np.hidden; np.hidden = !show; nb.setAttribute('aria-expanded', String(show)); });
+      nb.addEventListener('click', function(e){ e.stopPropagation(); var show = np.hidden; np.hidden = !show; nb.setAttribute('aria-expanded', String(show)); if(show){ var f=document.getElementById('ghurl'); if(f) setTimeout(function(){ f.focus(); }, 0); } });
       document.addEventListener('click', function(e){ if(!np.hidden && !np.contains(e.target)){ np.hidden = true; nb.setAttribute('aria-expanded','false'); } });
       document.addEventListener('keydown', function(e){ if(e.key === 'Escape' && !np.hidden){ np.hidden = true; nb.setAttribute('aria-expanded','false'); nb.focus(); } });
     }
-    var q = document.getElementById('q');
-    if(!q) return;
-    q.addEventListener('input', function(){
-      var term = q.value.trim().toLowerCase();
-      [].forEach.call(document.querySelectorAll('.doc'), function(d){
-        d.classList.toggle('hidden', term && (d.getAttribute('data-title')||'').indexOf(term)<0);
+    var nl = document.getElementById('newlocal');
+    if(nl && nativeNew) nl.addEventListener('click', function(e){ e.stopPropagation(); window.webkit.messageHandlers.seal.postMessage({action:'newReview'}); });
+    var ghurl = document.getElementById('ghurl'), ghgo = document.getElementById('ghgo'), gherr = document.getElementById('gherr');
+    if(ghgo && ghurl){
+      function ghsubmit(){
+        var u = ghurl.value.trim(); if(!u) return;
+        gherr.hidden = true; ghgo.disabled = true; var lbl = ghgo.textContent; ghgo.textContent = 'Opening…';
+        function fail(msg){ gherr.textContent = msg; gherr.hidden = false; ghgo.disabled = false; ghgo.textContent = lbl; }
+        fetch('/api/new', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ url: u }) })
+          .then(function(r){ return r.json().catch(function(){ return { ok:false, error:'unexpected response from SealMD — try again' }; }); })
+          .then(function(j){ if(j && j.ok){ location.reload(); } else { fail((j && j.error) || "Couldn't open that link — check the URL and try again"); } })
+          .catch(function(){ fail("Couldn't reach SealMD — make sure it's still running, then try again."); });
+      }
+      ghgo.addEventListener('click', function(e){ e.stopPropagation(); ghsubmit(); });
+      ghurl.addEventListener('keydown', function(e){ if(e.key === 'Enter'){ e.preventDefault(); ghsubmit(); } });
+    }
+    // One-click sealmd.net connect: mint a nonce, open the hosted sign-in tab, poll
+    // until the token lands. After this, per-doc "Get public link" needs no login.
+    var gc = document.getElementById('galconnect');
+    if(gc){
+      fetch('/api/connect/status').then(function(r){ return r.json(); }).then(function(s){ if(s && s.connected){ gc.textContent = 'sealmd.net ✓'; gc.disabled = true; } gc.hidden = false; }).catch(function(){ gc.hidden = false; });
+      gc.addEventListener('click', function(){
+        var orig = gc.textContent; gc.disabled = true; gc.textContent = 'Opening sign-in…';
+        fetch('/api/connect/start', { method:'POST', headers:{'content-type':'application/json'}, body:'{}' })
+          .then(function(r){ return r.json(); })
+          .then(function(s){
+            if(!s || !s.ok){ gc.textContent = orig; gc.disabled = false; return; }
+            window.open(s.url, '_blank', 'noopener');
+            gc.textContent = 'Waiting for sign-in…';
+            var t0 = Date.now();
+            var iv = setInterval(function(){
+              if(Date.now() - t0 > 5*60*1000){ clearInterval(iv); gc.textContent = orig; gc.disabled = false; return; }
+              fetch('/api/connect/status').then(function(r){ return r.json(); }).then(function(st){ if(st && st.connected){ clearInterval(iv); gc.textContent = 'sealmd.net ✓'; } }).catch(function(){});
+            }, 2000);
+          }).catch(function(){ gc.textContent = orig; gc.disabled = false; });
       });
+    }
+    var q = document.getElementById('q');
+    var seg = document.getElementById('galfilter');
+    var activeF = 'all';
+    function matchF(d){
+      if(activeF==='all') return true;
+      if(activeF==='open') return d.getAttribute('data-open')==='1';
+      return (d.getAttribute('data-state')||'')===activeF;
+    }
+    function apply(){
+      var term = q ? q.value.trim().toLowerCase() : '';
+      [].forEach.call(document.querySelectorAll('.doc'), function(d){
+        var hit = (!term || (d.getAttribute('data-title')||'').indexOf(term)>=0) && matchF(d);
+        d.classList.toggle('hidden', !hit);
+      });
+    }
+    if(q) q.addEventListener('input', apply);
+    if(seg) seg.addEventListener('click', function(e){
+      var b = e.target.closest('button[data-f]'); if(!b) return;
+      activeF = b.getAttribute('data-f');
+      [].forEach.call(seg.querySelectorAll('button'), function(x){ var on=x===b; x.classList.toggle('on',on); x.setAttribute('aria-selected', on?'true':'false'); });
+      apply();
     });
   })();
 </script>
@@ -2335,14 +2848,46 @@ function scanGalleryEntries(root) {
 // links to /open/<idx>, which lazily spawns (or reuses) a `seal serve` child for
 // that doc and 302s to its live URL — so a click lands on the LIVE review, not a
 // frozen export. Children die with the hub.
+// Normalize a GitHub link to a raw-content URL + a filename. Accepts a blob URL
+// (github.com/OWNER/REPO/blob/REF/PATH), an already-raw URL (raw.githubusercontent
+// .com/…), or a gist raw URL. Returns null for anything else — the ONLY hosts we
+// fetch, so a loopback page can't turn /api/new into an SSRF to an internal service.
+function githubRawUrl(input) {
+  let u;
+  try { u = new URL(input.trim()); } catch { return null; }
+  if (u.protocol !== 'https:') return null;
+  const host = u.hostname.toLowerCase();
+  const name = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || '');
+  if (host === 'raw.githubusercontent.com' || host === 'gist.githubusercontent.com') {
+    return { raw: u.origin + u.pathname, name };
+  }
+  if (host === 'github.com' || host === 'www.github.com') {
+    // /OWNER/REPO/blob/REF/PATH…  →  raw.githubusercontent.com/OWNER/REPO/REF/PATH…
+    const parts = u.pathname.split('/').filter(Boolean);
+    const bi = parts.indexOf('blob');
+    if (bi >= 2 && parts.length > bi + 1) {
+      const [owner, repo] = parts;
+      const rest = parts.slice(bi + 1).join('/');
+      return { raw: `https://raw.githubusercontent.com/${owner}/${repo}/${rest}`, name };
+    }
+  }
+  return null;
+}
+
 function cmdGalleryServe(root) {
   let port = parseInt(arg('port') || '4400', 10);
   const kids = new Map();   // sidecar path → { child, url, starting }
+  // Browser-connect handshake (same design as the doc-serve server): a single-use
+  // nonce minted by /api/connect/start, burned by the cross-origin /api/connect POST
+  // the sealmd.net tokens page makes. Connect once at the hub → every doc can share.
+  let hubPendingConnect = null;
   function ensureServe(e) {
     const k = kids.get(e.sidecar);
     if (k && k.child.exitCode == null) return k.starting;
     const child = spawn(process.execPath, [ENGINE, 'serve', '--in', e.doc], {
-      stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CI: '1' },
+      // tell the review server where the gallery hub is, so it can show a
+      // "← Documents" back link (the desktop app opens cards in one window).
+      stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CI: '1', SEAL_HUB_URL: `http://127.0.0.1:${port}/` },
     });
     const rec = { child, url: null };
     rec.starting = new Promise((res, rej) => {
@@ -2366,15 +2911,156 @@ function cmdGalleryServe(root) {
     kids.set(e.sidecar, rec);
     return rec.starting;
   }
+  // After /api/new inits a doc, find its gallery entry (match on realpath'd doc
+  // path) and start/reuse its live server, so the response can hand the caller a
+  // ready url. Returns null if the entry can't be found or served — the caller
+  // then returns ok:true without a url and the client falls back to self-serving.
+  async function hubServeUrl(docFile) {
+    try {
+      let rp; try { rp = realpathSync(docFile); } catch { rp = resolve(docFile); }
+      const entry = scanGalleryEntries(root).find((e) => {
+        try { return realpathSync(e.doc) === rp; } catch { return resolve(e.doc) === rp; }
+      });
+      if (!entry) return null;
+      return await ensureServe(entry);
+    } catch { return null; }
+  }
+  // Same boundary story as cmdServe: loopback bind is not auth. Reject foreign
+  // Host (DNS rebinding would let a web page read the doc index) and cross-site
+  // Origin/Sec-Fetch (a drive-by page hitting /open/N would spawn serve children).
+  const GAL_LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
   const server = createServer(async (req, res) => {
     try {
-      if (req.method !== 'GET') { res.writeHead(405).end(); return; }
+      if (!GAL_LOOPBACK.has((req.headers.host || '').replace(/:\d+$/, ''))) { res.writeHead(403).end('forbidden host'); return; }
       const url = new URL(req.url, 'http://127.0.0.1');
+      // /api/connect is the ONE deliberately cross-origin route: the sealmd.net tokens
+      // page POSTs the freshly-minted token straight to this loopback hub. It runs
+      // BEFORE the same-origin gate; its auth is the single-use nonce from
+      // /api/connect/start (10-min expiry) and an Origin that is exactly the hosted base.
+      if (url.pathname === '/api/connect' && (req.method === 'OPTIONS' || req.method === 'POST')) {
+        const allowed = new URL(process.env.SEAL_API_BASE || 'https://www.sealmd.net').origin;
+        const cors = { 'access-control-allow-origin': allowed, vary: 'Origin' };
+        const Jc = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json', ...cors }); res.end(JSON.stringify(obj)); };
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, { ...cors, 'access-control-allow-methods': 'POST', 'access-control-allow-headers': 'content-type', 'access-control-allow-private-network': 'true', 'access-control-max-age': '600' });
+          return res.end();
+        }
+        if ((req.headers.origin || '') !== allowed) return Jc(403, { ok: false, error: 'origin not allowed' });
+        const b = await readBody(req);
+        const pend = hubPendingConnect; hubPendingConnect = null; // single-use: any attempt burns it
+        if (!pend || String(b.state || '') !== pend.nonce || Date.now() > pend.exp) {
+          return Jc(403, { ok: false, error: 'connect request expired or unknown — click Connect again' });
+        }
+        const tok = String(b.token || '').trim();
+        if (!/^[\x21-\x7e]{20,300}$/.test(tok)) return Jc(400, { ok: false, error: 'that does not look like a token' });
+        storeToken(tok);
+        return Jc(200, { ok: true });
+      }
+      const o = req.headers.origin;
+      if (o) { let ok = false; try { ok = GAL_LOOPBACK.has(new URL(o).hostname); } catch {} if (!ok) { res.writeHead(403).end('forbidden origin'); return; } }
+      if ((req.headers['sec-fetch-site'] || '') === 'cross-site') { res.writeHead(403).end('forbidden'); return; }
+      // POSTs the hub accepts: create a review (/api/new) + browser-connect handshake.
+      // Everything else is GET (gallery + /open redirects).
+      if (req.method !== 'GET' && !['/api/new', '/api/connect/start', '/api/connect/token'].includes(url.pathname)) { res.writeHead(405).end(); return; }
+      // browser-connect: mint the single-use nonce + hand back the hosted connect URL
+      if (req.method === 'POST' && url.pathname === '/api/connect/start') {
+        hubPendingConnect = { nonce: randomBytes(24).toString('base64url'), exp: Date.now() + 10 * 60 * 1000 };
+        const base = (process.env.SEAL_API_BASE || 'https://www.sealmd.net').replace(/\/$/, '');
+        // req.headers.host is loopback-validated above — it's the callback the hosted page POSTs to
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, url: base + '/settings/tokens?connect=' + encodeURIComponent(req.headers.host) + '&state=' + hubPendingConnect.nonce }));
+        return;
+      }
+      // paste fallback (same-origin, gated by the loopback/origin checks above)
+      if (req.method === 'POST' && url.pathname === '/api/connect/token') {
+        const b = await readBody(req);
+        const tok = String(b.token || '').trim();
+        if (!/^[\x21-\x7e]{20,300}$/.test(tok)) { res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: false, error: 'that does not look like a token' })); return; }
+        storeToken(tok);
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/connect/status') {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, connected: !!(process.env.SEAL_API_TOKEN || storedToken()) }));
+        return;
+      }
+      // identity marker so the desktop app can tell "the seal hub" from any
+      // random dev server squatting the port before adopting it
+      if (url.pathname === '/healthz') {
+        // Report whether a hosted-AI key is in effect (and which model) so the desktop
+        // app can show its one-time privacy disclosure even when the key comes from the
+        // login shell's profile — which the Finder-launched app's own env never sees.
+        const ai = !!(process.env.SEAL_AI_KEY || process.env.ANTHROPIC_API_KEY);
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          app: 'sealmd-hub', root, ai,
+          // rev lets an adopting `start` detect a hub running different code (the
+          // stale-bundled-CLI incident); localApp tells it the hub belongs to the
+          // desktop app, so user-facing wording can say "SealMD app", not jargon.
+          rev: cliRev(), localApp: process.env.SEAL_LOCAL_APP === '1',
+          aiModel: ai ? (process.env.SEAL_AI_MODEL || (process.env.ANTHROPIC_API_KEY ? 'claude-opus-4-8' : 'openrouter/free')) : null,
+          aiBase: ai ? (process.env.SEAL_AI_KEY ? (process.env.SEAL_AI_BASE_URL || 'https://openrouter.ai/api/v1') : 'https://api.anthropic.com') : null,
+        }));
+        return;
+      }
       if (url.pathname === '/') {
         const entries = scanGalleryEntries(root);
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-          .end(buildGalleryPage(entries, root, join(root, 'gallery.review.html'), { serve: true }));
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'x-seal-hub': '1', 'cache-control': 'no-store' })
+          .end(buildGalleryPage(entries, root, join(root, 'gallery.review.html'), { serve: true, app: process.env.SEAL_LOCAL_APP === '1' }));
         return;
+      }
+      // Create a review from inside the app — no Claude, no CLI. The desktop app's
+      // native file picker POSTs the chosen .md path; we init its sidecar in-process.
+      // Loopback + Host/Origin gated above; path must be a real .md under root (no
+      // arbitrary-filesystem init from a drive-by loopback page).
+      if (req.method === 'POST' && url.pathname === '/api/new') {
+        const send = (code, o) => res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(o));
+        const b = await readBody(req);
+        // From a GitHub URL: fetch the raw Markdown, save it under root, then init.
+        // Restricted to GitHub hosts (no arbitrary-URL SSRF from a loopback page).
+        if (b.url) {
+          try {
+            const gh = githubRawUrl(String(b.url));
+            if (!gh) return send(400, { ok: false, error: 'paste a GitHub link to a .md file (github.com/…/blob/… or a raw URL)' });
+            const r = await fetch(gh.raw, { redirect: 'follow', signal: AbortSignal.timeout(20000) });
+            if (!r.ok) return send(502, { ok: false, error: `GitHub returned ${r.status} — is the file public?` });
+            const text = await r.text();
+            if (text.length > 5 * 1024 * 1024) return send(413, { ok: false, error: 'file is too large' });
+            // land it under root with a safe basename (no path separators / traversal)
+            const name = gh.name.replace(/[^\w.\- ]+/g, '_').replace(/^\.+/, '') || 'document.md';
+            let dest = join(resolve(root), /\.(md|markdown)$/i.test(name) ? name : name + '.md');
+            for (let i = 1; existsSync(dest); i++) dest = join(resolve(root), name.replace(/(\.[^.]+)?$/, `-${i}$1`));
+            writeFileSync(dest, text, 'utf8');
+            const sp = sidecarPath(dest);
+            if (!existsSync(sp)) initSidecar(dest, {});
+            emitEvent({ type: 'review_created', doc: dest, source: gh.raw });
+            // hand back the live url too (adopters open it directly); ok:true stays
+            // present with or without url so the Mac app's ok===true check is unaffected.
+            const u = await hubServeUrl(dest);
+            return send(200, u ? { ok: true, sidecar: sp, doc: dest, url: u } : { ok: true, sidecar: sp, doc: dest });
+          } catch (e) { return send(500, { ok: false, error: String(e.message || e).slice(0, 200) }); }
+        }
+        const p = resolve(String(b.path || ''));
+        if (!/\.(md|markdown)$/i.test(p)) return send(400, { ok: false, error: 'pick a Markdown (.md) file' });
+        let st; try { st = statSync(p); } catch { return send(404, { ok: false, error: 'file not found' }); }
+        if (!st.isFile()) return send(400, { ok: false, error: 'not a file' });
+        // Containment is checked on realpaths ONLY (below) — a textual pre-check here
+        // would reject valid paths whenever root sits under a symlinked component
+        // (macOS /var → /private/var: `start` POSTs the realpath'd doc) while adding
+        // no security: a symlink under root escaping outside passes textual anyway.
+        // (mirrors serveDocAsset's realpathSync hardening).
+        let real; try { real = realpathSync(p); } catch { return send(404, { ok: false, error: 'file not found' }); }
+        // realpath the root too: otherwise a root under a symlinked component (macOS
+        // /tmp → /private/tmp, a symlinked Documents) would reject every valid file.
+        let realRoot; try { realRoot = realpathSync(resolve(root)); } catch { realRoot = resolve(root); }
+        if (!underRoot(real, realRoot)) return send(400, { ok: false, error: 'file must be inside this workspace folder' });
+        try {
+          const sp = sidecarPath(p);
+          if (!existsSync(sp)) initSidecar(p, {});
+          emitEvent({ type: 'review_created', doc: p });
+          // include the live url for adopters; ok:true is present regardless so the
+          // Mac app (which only checks ok===true) is backward compatible.
+          const u = await hubServeUrl(p);
+          return send(200, u ? { ok: true, sidecar: sp, url: u } : { ok: true, sidecar: sp });
+        } catch (e) { return send(500, { ok: false, error: String(e.message || e) }); }
       }
       const m = url.pathname.match(/^\/open\/(\d+)$/);
       if (m) {
@@ -2388,13 +3074,21 @@ function cmdGalleryServe(root) {
       }
       res.writeHead(404).end();
     } catch (err) {
-      res.writeHead(502, { 'content-type': 'text/plain' }).end('could not start the review server: ' + String(err.message || err));
+      console.error(err);
+      res.writeHead(502, { 'content-type': 'text/plain' }).end('SealMD couldn\'t open that review — reload this page to try again.');
     }
   });
   const shutdown = () => { for (const { child } of kids.values()) { try { child.kill(); } catch {} } process.exit(0); };
   for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, shutdown);
+  // Desktop app mode: the app is pinned to one port and kills us on quit — but
+  // not on crash/Force Quit. Self-terminate when reparented to launchd (ppid 1)
+  // so no orphan hub (running a stale bundled CLI) survives the app.
+  if (process.env.SEAL_LOCAL_APP === '1') setInterval(() => { if (process.ppid === 1) shutdown(); }, 5000).unref();
   server.on('error', (err) => {
     if (err && err.code === 'EADDRINUSE') {
+      // strict mode (desktop app): the caller is pinned to this port — moving
+      // would strand it, so fail loudly instead of auto-bumping.
+      if (flag('port-strict') || process.env.SEAL_LOCAL_APP === '1') die(`port ${port} is already in use`);
       const next = port + 1;
       console.error(`seal gallery — port ${port} busy, trying ${next}…`);
       port = next;
@@ -2405,7 +3099,7 @@ function cmdGalleryServe(root) {
     const u = `http://127.0.0.1:${port}/`;
     console.error(`seal gallery — live hub at ${u}  (loopback only; Ctrl-C stops it and every review it opened)`);
     out({ ok: true, action: 'gallery', mode: 'serve', url: u, root });
-    if (flag('open')) {
+    if (flag('open') && !process.env.SEAL_NO_OPEN) {
       const cmd = process.platform === 'darwin' ? ['open', [u]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', u]] : ['xdg-open', [u]];
       try { spawn(cmd[0], cmd[1], { detached: true, stdio: 'ignore' }).unref(); } catch {}
     }
@@ -2457,6 +3151,9 @@ Everyday:
   reply     --id ID --body B [--author A]
   accept    apply a suggestion into the doc   --id ID
   resolve   --id ID   (alias: dismiss)      reopen --id ID
+  address   --id ID [--body NOTE]   agent marks a comment addressed (awaiting human confirmation)
+  seen      mark the doc reviewed for a viewer  --as "Name"   (the next open
+            highlights the blocks that changed since — pass --as to render too)
   status    comments + anchors      [--json]
   gallery   one page listing every review under a directory  [dir] [--out f.html] [--open]
             --serve runs a live hub: each card starts/reuses that doc's live
@@ -2480,6 +3177,8 @@ Sharing:
   pr        open/reuse a GitHub PR for the review + mirror the comments onto it
   pull      pull NEW comments from the PR back into the review  [--pr URL]
   summary   write a role-tailored summary  --role "Label" [--file j.json | --json '…' | stdin]
+  prereview write AI pre-review findings for a role  --role "Label" [--file j.json | --json '…' | stdin]
+            body: {"findings":[{severity:blocker|warn|note, title, detail, src:"blk-N"?}]} (max 12)
 
 Advanced / plumbing (start does most of this for you):
   init      create the sidecar + notification setup
@@ -2489,7 +3188,7 @@ Advanced / plumbing (start does most of this for you):
   serve     raw live server (live — start wraps this)  [--port N] [--open] [--notify-cmd CMD]
   blocks    list addressable blocks           [--all]
   backfill-src   backfill source spans for existing anchors
-  pending   list role summaries the live page requested but that don't exist yet  [--json]
+  pending   list role summaries + pre-reviews the live page requested but that don't exist yet  [--json]
   hash      print bare-hex content hash
   doctor    validate the sidecar (read-only)               [--json]
 
@@ -2511,7 +3210,7 @@ const RENDER_B = ['no-render', 'open'];
 const SERVE_OPTS = { value: ['port', 'notify-cmd', 'pull-interval', ...NOTIFY_OPTS, ...RENDER_V], bool: ['open', 'auto-commit'] };
 const COMMAND_FLAGS = {
   init: { value: ['title', 'owner', 'notify', ...NOTIFY_OPTS, ...RENDER_V], bool: ['force', ...RENDER_B] },
-  start: { value: ['title', 'owner', 'notify', ...SERVE_OPTS.value], bool: ['force', ...SERVE_OPTS.bool] },
+  start: { value: ['title', 'owner', 'notify', ...SERVE_OPTS.value], bool: ['force', 'no-hub', ...SERVE_OPTS.bool] },
   serve: SERVE_OPTS,
   status: { value: [], bool: ['json'] },
   comment: { value: ['author', 'body', 'anchor', 'suggest', 'mention', ...RENDER_V], bool: RENDER_B },
@@ -2519,10 +3218,13 @@ const COMMAND_FLAGS = {
   resolve: { value: ['id', ...RENDER_V], bool: RENDER_B },
   dismiss: { value: ['id', ...RENDER_V], bool: RENDER_B },
   reopen: { value: ['id', ...RENDER_V], bool: RENDER_B },
+  address: { value: ['id', 'body', ...RENDER_V], bool: RENDER_B },
   accept: { value: ['id', ...RENDER_V], bool: RENDER_B },
-  render: { value: RENDER_V, bool: RENDER_B },
+  seen: { value: ['as', ...RENDER_V], bool: RENDER_B },
+  render: { value: [...RENDER_V, 'as'], bool: RENDER_B },
   gallery: { value: ['out', 'port', 'hub-port'], bool: ['open', 'bundle', 'serve', 'live-links'] },
   summary: { value: ['role', 'file', 'json', ...RENDER_V], bool: RENDER_B },
+  prereview: { value: ['role', 'file', 'json', ...RENDER_V], bool: RENDER_B },
   pending: { value: [], bool: ['json'] },
   commit: { value: ['message', 'm'], bool: ['push'] },
   pr: { value: ['title', 'body', 'branch'], bool: [] },
@@ -2566,25 +3268,28 @@ function validateFlags(cmd) {
   }
 }
 
-function run() {
+async function run() {
   const cmd0 = process.argv[2];
   // `seal <doc.md>` (bare path) is shorthand for `start`.
   const cmd = (cmd0 && /\.md$/i.test(cmd0) && !cmd0.startsWith('-')) ? 'start' : cmd0;
   validateFlags(cmd);
   try {
     switch (cmd) {
-      case 'start': cmdStart(); break;
+      case 'start': await cmdStart(); break;
       case 'init': cmdInit(); break;
       case 'status': cmdStatus(); break;
       case 'comment': cmdComment(); break;
       case 'reply': cmdReply(); break;
       case 'resolve': case 'dismiss': cmdSetStatus('resolved'); break;
       case 'reopen': cmdSetStatus('open'); break;
+      case 'address': cmdAddress(); break;
       case 'accept': cmdAccept(); break;
+      case 'seen': cmdSeen(); break;
       case 'render': cmdRender(); break;
       case 'gallery': cmdGallery(); break;
       case 'serve': cmdServe(); break;
       case 'summary': cmdSummary(); break;
+      case 'prereview': cmdPrereview(); break;
       case 'pending': cmdPending(); break;
       case 'commit': cmdCommit(); break;
       case 'pr': cmdPR(); break;
@@ -2604,5 +3309,13 @@ function run() {
   } catch (e) { die(String(e.message || e)); }
 }
 
-const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+let invokedDirectly = false;
+try {
+  invokedDirectly = !!process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+} catch {
+  // A `bun build --compile` standalone binary: process.argv[1] is a virtual
+  // /$bunfs path with no real inode, so realpathSync throws. In that build seal
+  // IS the entrypoint, so run directly.
+  invokedDirectly = import.meta.url.includes('/$bunfs/') || typeof Bun !== 'undefined';
+}
 if (invokedDirectly) run();

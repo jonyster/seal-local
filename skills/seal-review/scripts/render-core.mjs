@@ -29,6 +29,7 @@
 // system-ui font stack (Roboto first if locally installed; no webfont fetch).
 // ============================================================================
 
+import { createHash } from 'node:crypto';
 import katex from './vendor/katex.mjs';
 
 // ---- render-time minifiers (zero-dep) -------------------------------------
@@ -102,6 +103,27 @@ export function renderInline(text) {
     codeSpans.push(renderMath(tex.replace(/\\\$/g, '$'), false));
     return token;
   });
+  // Raw inline HTML (common in agent/README output): render a small whitelist as
+  // placeholders so it survives escaping, strip pure-layout containers, and decode
+  // entities so "&nbsp;" reads as a space. Anything not whitelisted still escapes
+  // to visible text. Attributes are dropped (href/src re-emitted via safeUrl only),
+  // so no style/event handlers pass through.
+  const keepHtml = (h) => { const token = ` CODE${codeSpans.length} `; codeSpans.push(h); return token; };
+  out = out.replace(/<!--[\s\S]*?-->/g, '');
+  out = out.replace(/<br\s*\/?>/gi, () => keepHtml('<br>'));
+  out = out.replace(/<(\/?)(sub|sup|kbd|ins|u|s|b|i|em|strong|del|small|mark)>/gi,
+    (m, close, tag) => keepHtml(`<${close}${tag.toLowerCase()}>`));
+  out = out.replace(/<a\s[^>]*href=(["'])(.*?)\1[^>]*>/gi,
+    (m, q, url) => keepHtml(`<a href="${escapeHtml(safeUrl(url))}">`));
+  out = out.replace(/<\/a>/gi, () => keepHtml('</a>'));
+  out = out.replace(/<img\s[^>]*src=(["'])(.*?)\1[^>]*\/?>/gi, (m, q, src) => {
+    const alt = (m.match(/alt=(["'])(.*?)\1/i) || [, , ''])[2];
+    return keepHtml(/^https?:/i.test(src.trim())
+      ? `<span class="img-blocked" title="remote image not loaded (offline-safe)">🖼 ${escapeHtml(alt || src)}</span>`
+      : `<img src="${escapeHtml(safeUrl(src))}" alt="${escapeHtml(alt)}">`);
+  });
+  out = out.replace(/<\/?(?:div|center|span|p|font|section|figure|figcaption|picture|source|details|summary)\b[^>]*>/gi, '');
+  out = decodeEntities(out);
   out = escapeHtml(out);
   // Block REMOTE images — a live <img src=http…> would make the "self-contained,
   // zero-network" page phone home on open. Allow only data:/relative sources.
@@ -124,12 +146,13 @@ export function renderMarkdown(md) {
   return mdBlockHtml(md).map((b, n) => addBlockId(b, n)).join('\n');
 }
 
-// Top-level block HTML strings in document order. Array index === blk-N. This is
-// the single source of truth for block segmentation; renderMarkdown and
-// markdownBlocks both build on it so blk ids always line up.
-function mdBlockHtml(md) {
+// Top-level blocks in document order, each { html, src } where src is the exact
+// source markdown for that block. Array index === blk-N. This is the single source
+// of truth for block segmentation; mdBlockHtml, renderMarkdown, renderDocBody and
+// markdownBlocks all build on it so blk ids (and data-md round-trips) always line up.
+function mdBlockSegs(md) {
   const lines = md.split('\n');
-  const html = [];
+  const segs = [];
   let i = 0;
   const isBlank = (l) => l.trim() === '';
   function parseTableRow(line) {
@@ -189,6 +212,8 @@ function mdBlockHtml(md) {
   while (i < lines.length) {
     let line = lines[i];
     if (isBlank(line)) { i++; continue; }
+    const start = i;
+    const push = (h) => segs.push({ html: h, src: lines.slice(start, i).join('\n') });
     const fence = line.match(/^(\s*)(`{3,}|~{3,})(.*)$/);
     if (fence) {
       const marker = fence[2][0]; const fenceLen = fence[2].length; const lang = fence[3].trim().split(/\s+/)[0];
@@ -198,33 +223,33 @@ function mdBlockHtml(md) {
         if (close && close[2][0] === marker && close[2].length >= fenceLen) { i++; break; }
         code.push(lines[i]); i++;
       }
-      if (/^mermaid$/i.test(lang)) { html.push(`<pre class="mermaid">${escapeHtml(code.join('\n'))}</pre>`); continue; }
-      if (/^(math|latex|tex)$/i.test(lang)) { html.push(renderMath(code.join('\n').trim(), true)); continue; }
+      if (/^mermaid$/i.test(lang)) { push(`<pre class="mermaid">${escapeHtml(code.join('\n'))}</pre>`); continue; }
+      if (/^(math|latex|tex)$/i.test(lang)) { push(renderMath(code.join('\n').trim(), true)); continue; }
       const cls = lang ? ` class="language-${escapeHtml(lang)}"` : '';
-      html.push(`<pre><code${cls}>${escapeHtml(code.join('\n'))}</code></pre>`); continue;
+      push(`<pre><code${cls}>${escapeHtml(code.join('\n'))}</code></pre>`); continue;
     }
     if (/^\s*\$\$/.test(line)) {
       const body = line.replace(/^\s*\$\$/, '');
       const single = body.match(/^(.*?)\$\$\s*$/);            // single-line $$ x $$
-      if (single && single[1].trim()) { html.push(renderMath(single[1].trim(), true)); i++; continue; }
+      if (single && single[1].trim()) { i++; push(renderMath(single[1].trim(), true)); continue; }
       const buf = body.trim() ? [body] : []; i++;             // multi-line until closing $$
       while (i < lines.length) {
         const close = lines[i].match(/^(.*?)\$\$\s*$/);
         if (close) { if (close[1].trim()) buf.push(close[1]); i++; break; }
         buf.push(lines[i]); i++;
       }
-      html.push(renderMath(buf.join('\n').trim(), true)); continue;
+      push(renderMath(buf.join('\n').trim(), true)); continue;
     }
     const heading = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/);
-    if (heading) { html.push(`<h${heading[1].length}>${renderInline(heading[2])}</h${heading[1].length}>`); i++; continue; }
-    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { html.push('<hr>'); i++; continue; }
+    if (heading) { i++; push(`<h${heading[1].length}>${renderInline(heading[2])}</h${heading[1].length}>`); continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { i++; push('<hr>'); continue; }
     if (/^\s*>\s?/.test(line)) {
       const quoted = [];
       while (i < lines.length && (/^\s*>\s?/.test(lines[i]) || (!isBlank(lines[i]) && quoted.length))) {
         if (isBlank(lines[i])) break;
         quoted.push(lines[i].replace(/^\s*>\s?/, '')); i++;
       }
-      html.push(`<blockquote>${renderMarkdown(quoted.join('\n'))}</blockquote>`); continue;
+      push(`<blockquote>${renderMarkdown(quoted.join('\n'))}</blockquote>`); continue;
     }
     if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
       const header = parseTableRow(line);
@@ -238,9 +263,9 @@ function mdBlockHtml(md) {
       header.forEach((h, cidx) => { const a = aligns[cidx] ? ` style="text-align:${aligns[cidx]}"` : ''; t += `<th${a}>${renderInline(h)}</th>`; });
       t += '</tr></thead><tbody>';
       for (const r of rows) { t += '<tr>'; for (let cc = 0; cc < header.length; cc++) { const a = aligns[cc] ? ` style="text-align:${aligns[cc]}"` : ''; t += `<td${a}>${renderInline(r[cc] !== undefined ? r[cc] : '')}</td>`; } t += '</tr>'; }
-      t += '</tbody></table>'; html.push(t); continue;
+      t += '</tbody></table>'; push(t); continue;
     }
-    if (/^(\s*)([-*+]|\d+[.)])\s+/.test(line)) { const { html: lh, next } = parseList(i); html.push(lh); i = next; continue; }
+    if (/^(\s*)([-*+]|\d+[.)])\s+/.test(line)) { const { html: lh, next } = parseList(i); i = next; push(lh); continue; }
     const para = [];
     while (i < lines.length && !isBlank(lines[i])) {
       const l = lines[i];
@@ -255,11 +280,15 @@ function mdBlockHtml(md) {
     }
     if (para.length) {
       const joined = para.map((p) => p.replace(/ {2,}$/, ' BR ')).join('\n');
-      html.push(`<p>${renderInline(joined).replace(/ BR \n/g, '<br>\n')}</p>`);
+      push(`<p>${renderInline(joined).replace(/ BR \n/g, '<br>\n')}</p>`);
     }
   }
-  return html;
+  return segs;
 }
+
+// Backward-compatible view: just the rendered HTML per block (renderMarkdown +
+// markdownBlocks consume this and are unaffected by the src tracking above).
+function mdBlockHtml(md) { return mdBlockSegs(md).map((s) => s.html); }
 
 // Top-level blocks with their blk-N id and plain text. Same segmentation as
 // renderMarkdown, so blk ids always match the rendered anchors. Used to give a
@@ -272,10 +301,152 @@ export function markdownBlocks(md) {
   }));
 }
 
+// Content-addressed per-block ids for the re-review delta ("what changed since I
+// last looked"). id = sha1(block source) — ordinal-FREE on purpose: the `changed`
+// highlight set is a pure id-set difference, so folding the ordinal in would make a
+// single mid-doc insert/delete shift every downstream ordinal and flag the whole tail
+// as changed. Hashing content alone makes the delta text-based, mirroring hosted
+// blockDiff (packages/core/ai/change-brief.mjs — diff by block text). These ids are only
+// self-consistent within the plugin (same normalized md feeds both mark + render);
+// they are NOT byte-identical to hosted sha1(normalizedText + US + ordinal) and are
+// never compared across the two. mdBlockSegs preserves order, so index i in the
+// returned array still lines up with blk-i in the rendered doc.
+export function blockIds(md) {
+  return mdBlockSegs(md).map((s) => createHash('sha1').update(s.src, 'utf8').digest('hex'));
+}
+
+// Content-addressed block records for the re-review delta: { id, text, type }.
+// id === blockIds (sha1(block source), so index i still lines up with blk-i). text +
+// type feed the similarity pairing in seenDelta (mirroring hosted computeSeenDelta): a
+// vanished "seen" block only counts as an in-place EDIT rather than a removal when an
+// added block of the SAME type shares enough of its words. type is a coarse block class.
+export function blockInfos(md) {
+  return mdBlockSegs(md).map((s) => ({
+    id: createHash('sha1').update(s.src, 'utf8').digest('hex'),
+    text: s.src,
+    type: classifyBlock(s.src),
+  }));
+}
+
+// Coarse block class for edit-vs-unrelated pairing. Mirrors the intent of hosted
+// @seal/anchor classify(); the exact labels needn't byte-match hosted (these ids are
+// never compared across the two), only be self-consistent so same-kind blocks can pair
+// and different-kind blocks never do.
+function classifyBlock(src) {
+  const first = (src || '').split('\n', 1)[0];
+  if (/^#{1,6}\s/.test(first)) return 'heading';
+  if (/^\s*(`{3,}|~{3,})/.test(first)) return 'code';
+  if (/^\s*>\s?/.test(first)) return 'blockquote';
+  if (/^\s*([-*+]|\d+[.)])\s+/.test(first)) return 'list';
+  if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(first)) return 'hr';
+  if (/^\s*\$\$/.test(first)) return 'math';
+  if (first.includes('|')) return 'table';
+  return 'paragraph';
+}
+
+// Jaccard word-overlap of two blocks (1 when both are wordless, e.g. a rule) and the bar
+// above which an added block counts as an EDIT of a removed one. Ported from hosted
+// review.mjs (blockWords / blockSimilarity / EDIT_SIMILARITY) so the plugin and
+// sealmd.net compute the removed count identically.
+function blockWords(text) {
+  return new Set(String(text || '').toLowerCase().match(/[a-z0-9]+/g) || []);
+}
+function blockSimilarity(a, b) {
+  const A = blockWords(a); const B = blockWords(b);
+  if (A.size === 0 && B.size === 0) return 1;
+  let inter = 0; for (const w of A) if (B.has(w)) inter++;
+  const union = A.size + B.size - inter;
+  return union === 0 ? 0 : inter / union;
+}
+const EDIT_SIMILARITY = 0.5;
+
+// Pure delta between a viewer's seen marker and the current doc:
+// `changed` = indices (=== blk-N) of current blocks whose id is not in the seen set
+// (new or edited blocks — the highlight set). `removed` = seen blocks now gone with
+// nothing put in their place. An in-place edit surfaces as a removed+added pair of the
+// SAME block type with high word overlap; that pair is already counted as a change, so
+// its removal is NOT counted — but a genuinely new block that merely reused a deleted
+// block's slot does NOT cancel the deletion. This is the similarity-based pairing hosted
+// uses (computeSeenDelta in packages/core/review.mjs), so plugin and hosted compute
+// `removed` identically (same delete+append edit => removed 2 on both sides).
+//
+// current/seen accept rich block records ({id,text,type} from blockInfos) OR legacy
+// id-string arrays (older markers stored only block_ids). With id-only inputs there is
+// no text to pair on, so it falls back to the prior ordinal cancel-by-slot approximation,
+// preserving those markers' earlier behavior.
+export function seenDelta(current, seen) {
+  const cur = (current || []).map((b) => (typeof b === 'string' ? { id: b } : b));
+  const sn = (seen || []).map((b) => (typeof b === 'string' ? { id: b } : b));
+  const seenIds = new Set(sn.map((b) => b.id));
+  const curIds = new Set(cur.map((b) => b.id));
+  const changed = [];
+  cur.forEach((b, i) => { if (!seenIds.has(b.id)) changed.push(i); });
+  // Legacy id-only inputs → no text to pair on; keep the prior ordinal heuristic.
+  if (cur.some((b) => b.text == null) || sn.some((b) => b.text == null)) {
+    const addedAt = new Set(changed);
+    let removed = 0;
+    sn.forEach((b, i) => { if (!curIds.has(b.id) && !addedAt.has(i)) removed++; });
+    return { changed, removed };
+  }
+  const added = cur.filter((b) => !seenIds.has(b.id));
+  const removedBlocks = sn.filter((b) => !curIds.has(b.id));
+  const paired = new Array(added.length).fill(false);
+  let removed = 0;
+  for (const r of removedBlocks) {
+    let best = -1; let bestSim = 0;
+    for (let i = 0; i < added.length; i++) {
+      if (paired[i] || added[i].type !== r.type) continue;
+      const sim = blockSimilarity(r.text, added[i].text);
+      if (sim > bestSim) { bestSim = sim; best = i; }
+    }
+    if (best >= 0 && bestSim >= EDIT_SIMILARITY) { paired[best] = true; continue; }
+    removed++;
+  }
+  return { changed, removed };
+}
+
 // Inject id="blk-N" into the first tag of a top-level rendered block.
 function addBlockId(block, n) {
   return block.replace(/^(\s*)<([a-z0-9]+)(\s|>)/i, (m, ws, tag, rest) =>
     `${ws}<${tag} id="blk-${n}"${rest === '>' ? '>' : rest}`);
+}
+
+// Inject id="blk-N" + extra attributes into the first tag of a rendered block.
+function addBlockAttrs(block, n, extra) {
+  return block.replace(/^(\s*)<([a-z0-9]+)(\s|>)/i, (m, ws, tag, rest) =>
+    `${ws}<${tag} id="blk-${n}"${extra}${rest === '>' ? '>' : rest}`);
+}
+
+// Merge class="chg" into a rendered block's first tag WITHOUT emitting a
+// duplicate class attribute (e.g. <pre class="mermaid"> — the parser would
+// silently drop the second class and break Mermaid rendering).
+function addChgClass(block) {
+  return block.replace(/^(\s*)<([a-z0-9]+)([^>]*)>/i, (m, ws, tag, attrs) =>
+    /\bclass="/.test(attrs) ? `${ws}<${tag}${attrs.replace(/\bclass="/, 'class="chg ')}>` : `${ws}<${tag} class="chg"${attrs}>`);
+}
+
+// A block is inline-editable (owner Edit mode) when it's a heading or a single-line
+// paragraph — lists/tables/code/blockquotes round-trip poorly from contenteditable, so
+// they keep their original markdown (data-md) on save.
+function isEditableBlock(md) {
+  const t = md.trim();
+  return /^#{1,6}\s/.test(md) ||
+    (!/\n/.test(md) && t.length > 0 && !/^\s*([-*+]\s|\d+[.)]\s|>|\||`{3}|~{3}|#{1,6}(?!\s))/.test(t));
+}
+
+// Render the doc body block-by-block, tagging each top-level block with its source
+// markdown (data-md) and marking headings/single-line paragraphs inline-editable
+// (data-editable="1"). The client rebuilds full-doc markdown from data-md — swapping
+// only the blocks the owner edited — and POSTs it to /api/doc. Kept separate from
+// renderMarkdown so its unit contract (and nested blockquote rendering) stay untouched.
+// `changed` (optional Set of block indices) marks re-review delta blocks with
+// class="chg" — the "changed since your last review" highlight.
+export function renderDocBody(md, changed = null) {
+  return mdBlockSegs(md).map((b, n) => {
+    const editable = isEditableBlock(b.src) ? ' data-editable="1"' : '';
+    const html = changed && changed.has(n) ? addChgClass(b.html) : b.html;
+    return addBlockAttrs(html, n, ` data-md="${escapeHtml(b.src)}"${editable}`);
+  }).join('\n');
 }
 
 export function deriveSummary(md, wordCount) {
@@ -395,6 +566,37 @@ ${judg.length ? `<h3>Your call to make</h3>${judges}` : ''}
 <div class="meta2"><span>Full document: <b>${wordCount.toLocaleString()} words</b></span><span class="sep">·</span><span>${generic ? 'auto-derived from headings' : 'written for your role'}</span><span class="sep">·</span><span>open “Full doc” for everything</span></div>`;
 }
 
+// ---- the AI pre-review panel inner-HTML for ONE role ------------------------
+// Structured findings the agent wrote before humans read: severity chips (counts)
+// up top, then each finding as severity tag + title + detail, with the same
+// data-src/hassrc click-to-jump provenance the summary points use.
+const PREREV_TAG = { blocker: 'Blocker', warn: 'Warning', note: 'Note' };
+const PREREV_NOUN = { blocker: 'blocker', warn: 'warning', note: 'note' };
+const PREREV_HEAD = '<div class="pr-hd"><span class="pr-k">Pre-review</span>';
+export function prereviewReadyInner(pr) {
+  if (!pr) return '';
+  const findings = (Array.isArray(pr.findings) ? pr.findings : [])
+    .filter((f) => f && PREREV_TAG[f.severity] && String(f.title || '').trim());
+  // A stored pre-review that came back clean is a first-class outcome, not an
+  // absence of one — render an explicit clean-state panel (hosted parity, the
+  // review-page.mjs .prv-clear card) so a clean role never falls through to the
+  // "Run AI pre-review" request affordance.
+  if (!findings.length) return `${PREREV_HEAD}</div><div class="pr-clear">✓ No gaps flagged — the rubric check came back clean for this lens.</div>`;
+  const counts = { blocker: 0, warn: 0, note: 0 };
+  for (const f of findings) counts[f.severity]++;
+  const chips = ['blocker', 'warn', 'note'].filter((s) => counts[s])
+    .map((s) => `<span class="pr-chip ${s}">${counts[s]} ${PREREV_NOUN[s]}${counts[s] === 1 ? '' : 's'}</span>`).join('');
+  const items = findings.map((f) => {
+    const src = String(f.src || '').trim();
+    const jump = src ? ` data-src="${escapeHtml(src)}" tabindex="0" role="button" title="Jump to this block in the Full doc"` : '';
+    return `<div class="pr-item ${escapeHtml(f.severity)}${src ? ' hassrc' : ''}"${jump}><span class="pr-sev ${escapeHtml(f.severity)}">${PREREV_TAG[f.severity]}</span><div class="pr-bd"><div class="pr-t">${escapeHtml(String(f.title || '').trim())}${src ? '<span class="jarr" aria-hidden="true">↪</span>' : ''}</div>${String(f.detail || '').trim() ? `<div class="pr-d">${renderInline(String(f.detail))}</div>` : ''}</div></div>`;
+  }).join('');
+  return `${PREREV_HEAD}${chips}</div><div class="pr-list">${items}</div>`;
+}
+// The "no findings yet" body for serve mode — a request affordance the client
+// wires to POST /api/prereview (queues the role for the AI console to fulfil).
+const PREREV_REQ_HTML = `${PREREV_HEAD}</div><div class="pr-empty">No AI pre-review for this role yet.</div><button class="btn ghost tiny pr-req" type="button">Run AI pre-review</button>`;
+
 function avInitials(name) { return escapeHtml(String(name || '?').split(/\s+/).map((w) => w[0]).join('').slice(0, 2).toUpperCase()); }
 
 // ---- one comment / suggestion card -----------------------------------------
@@ -409,7 +611,20 @@ function cardActions(c) {
   // accepted is terminal: the suggestion is already in the doc. Show that on any
   // status (a reopened-after-accept comment must not re-offer a broken Accept).
   if (c.accepted) return '<div class="cacc">✓ applied to the document</div>';
-  if (c.status === 'resolved') return '';
+  // Addressed = the agent fixed the doc and awaits the human's word. The badge
+  // renders everywhere (static included); Confirm (→ resolved) and Reopen (→ open)
+  // are serve-only like every other mutation.
+  if (c.status === 'addressed') {
+    const badge = '<div class="cbadge addr">✓ Addressed by agent</div>';
+    return RENDER_MODE === 'serve'
+      ? `${badge}<div class="cactions owneract"><button class="btn primary tiny" data-confirm="${escapeHtml(c.id)}">Confirm</button><button class="btn ghost tiny" data-reopen="${escapeHtml(c.id)}">Reopen</button></div>`
+      : badge;
+  }
+  // Resolved comments keep a Reopen affordance (hosted parity) so a dismissal is
+  // reversible from the page, not only via the CLI. Static export stays button-free.
+  if (c.status === 'resolved') return RENDER_MODE === 'serve'
+    ? `<div class="cactions owneract"><button class="btn ghost tiny" data-reopen="${escapeHtml(c.id)}">Reopen</button></div>`
+    : '';
   const accept = c.suggestion != null ? `<button class="btn primary tiny" data-accept="${escapeHtml(c.id)}">Accept</button>` : '';
   // Reply threads through the existing POST /api/reply — live server only (the
   // static export has no server to save to, so its markup stays unchanged).
@@ -437,7 +652,9 @@ function card(c) {
   const threadHtml = thread ? `<div class="thread">${thread}</div>` : '';
 
   if (isSug) {
-    const badge = disposed ? '<span class="sg-badge no">resolved</span>' : '<span class="sg-badge open">open</span>';
+    const badge = disposed ? '<span class="sg-badge no">resolved</span>'
+      : c.status === 'addressed' ? '<span class="sg-badge addr">addressed</span>'
+      : '<span class="sg-badge open">open</span>';
     const old = c.anchor ? c.anchor.quote : '';
     return `<div class="card sg${disposed ? ' disposed' : ''}" id="card-${escapeHtml(c.id)}" data-cmt-id="${escapeHtml(c.id)}"${anchorAttrs}>
   <div class="chead"><span class="av agent">${avInitials(c.author)}</span>
@@ -517,9 +734,10 @@ export const THEME_CSS = `
 
 export function renderReviewPage({
   title, owner = null, srcName, srcUrl, docPath = '', enginePath = 'seal', roles = [],
-  curatedRoles = [], reviewerRole = '', people = [],
+  curatedRoles = [], reviewerRole = '', people = [], prereviews = [],
   canCommit = false, gitRemote = null, autoCommit = false, dirty = false, unshared = false, canPR = false, changes = null,
   mdRaw, contentHash, wordCount, comments = [], renderedAt = '', mode = 'static', token = '', generic = false,
+  localApp = false, hubUrl = null, seen = null, seenBoot = null,
 }) {
   title = decodeEntities(title);   // "# &nbsp;X" → space, not a literal "&nbsp;"
   RENDER_MODE = mode;              // let cardActions() distinguish serve vs static export
@@ -532,7 +750,21 @@ export function renderReviewPage({
   const suggestions = comms.filter((c) => c.suggestion != null);
   const plainComments = comms.filter((c) => c.suggestion == null);
 
-  const fullHtml = renderMarkdown(mdRaw);
+  const fullHtml = renderDocBody(mdRaw, seen && seen.changed.length ? new Set(seen.changed) : null);
+
+  // ---- re-review delta banner ("N blocks changed since your last review") ----
+  // Static export: baked server-side when the render was given a --as viewer with
+  // a seen marker. Serve: rendered hidden and populated client-side (seenApply)
+  // from SEAL.seenBoot once the page knows the viewer's localStorage identity —
+  // the same identity comments are attributed with. No marker → no banner.
+  const seenBanner = mode === 'serve'
+    ? '<div class="seenbanner" id="seenBanner" hidden><span class="sb-txt" id="seenTxt"></span><button class="btn ghost tiny" id="seenNext" type="button">Next change</button></div>'
+    : (seen && (seen.changed.length || seen.removed)
+        ? `<div class="seenbanner" id="seenBanner"><span class="sb-txt" id="seenTxt">${seen.changed.length === 0 ? `${seen.removed} block${seen.removed === 1 ? '' : 's'} removed since your last review` : `${seen.changed.length} block${seen.changed.length === 1 ? '' : 's'} changed since your last review${seen.removed ? ` (${seen.removed} removed)` : ''}`}</span>${seen.changed.length ? '<button class="btn ghost tiny" id="seenNext" type="button">Next change</button>' : ''}</div>`
+        : '');
+  const seenMarkBtn = mode === 'serve'
+    ? '<button class="seenmark" id="seenMark" type="button" title="Record that you have reviewed this version — the next time it changes, the changed blocks are highlighted for you">✓ Mark as reviewed</button>'
+    : '';
 
   // http(s) url → open it (GitHub). Otherwise a button that reveals doc.md in the OS
   // file manager (browsers block file:// nav, so a plain link wouldn't work).
@@ -541,6 +773,22 @@ export function renderReviewPage({
     ? `<a class="src" id="srcChip" href="${escapeHtml(srcUrl)}" target="_blank" rel="noopener" title="Open ${escapeHtml(srcName)} on GitHub">${escapeHtml(srcName)} ↗</a>`
     : `<button type="button" class="src" id="srcChip" title="Reveal ${escapeHtml(srcName)} in your file manager">${escapeHtml(srcName)}</button>`;
   const verChip = `v·${escapeHtml(contentHash.slice(0, 7))}`;
+
+  // Provenance chip — every page says WHO is serving it, in words a non-developer
+  // can act on. This is the "which mode am I in" answer that used to live nowhere.
+  // Each state gets its own glyph AND spells the save/no-save answer in the
+  // VISIBLE label (tooltips don't exist on touch, and screen readers announce the
+  // text, not the title): 🟢 = live, comments save; ⏳ = live but short-lived,
+  // comments still save; 📄 = frozen file, nothing saves. A padlock is avoided —
+  // it misreads as "locked/read-only" — so privacy ("private to this computer")
+  // lives in the plain-words tooltip.
+  const provChip = mode !== 'serve'
+    ? '<span class="src" aria-label="Review location: offline snapshot, read-only — comments do not save here" title="A frozen copy: comments typed here do not save. Ask whoever sent it for the live review link — or open the document in SealMD">📄 offline snapshot · read-only</span>'
+    : localApp
+      ? '<span class="src" aria-label="Review location: the SealMD app on this computer — comments save automatically" title="This page belongs to the SealMD app, private to this computer — comments save automatically">🟢 SealMD app · comments save</span>'
+      : hubUrl
+        ? '<span class="src" aria-label="Review location: SealMD running on this computer — comments save automatically" title="This page belongs to SealMD started from a terminal, private to this computer — comments save automatically">🟢 SealMD on this computer · comments save</span>'
+        : '<span class="src" aria-label="Review location: a temporary review page — comments still save, only the page itself is short-lived" title="A temporary review page — comments save to the review file, but the page itself goes away when the review stops running. Open the SealMD app to keep reviews in one place">⏳ temporary review page · comments still save</span>';
 
   // ---- role data: key everything by slug(label) -----------------------------
   const roleMap = {};   // slug -> ready inner html
@@ -608,6 +856,18 @@ export function renderReviewPage({
 </div>
 <div id="sumReady">${roleMap[defaultSlug]}</div>`;
 
+  // ---- AI pre-review: per-role structured findings, keyed by slug like the
+  // summaries. The active role's panel bakes into the rail; the client swaps it
+  // on role switch (updatePrereview). Serve mode with nothing stored renders the
+  // request affordance; a static export renders nothing.
+  const preMap = {};
+  for (const p of (Array.isArray(prereviews) ? prereviews : [])) {
+    const slug = slugifyRole(p && p.role) || 'general';
+    const inner = prereviewReadyInner(p);
+    if (inner) preMap[slug] = inner;
+  }
+  const preReviewHtml = preMap[defaultSlug] || (mode === 'serve' ? PREREV_REQ_HTML : '');
+
   // ---- Change Brief rail pane: what CHANGED in the doc since the brief was written
   // (the baseline snapshot), ranked high-first — added/removed sections = High,
   // modified = Med. Each a number badge + severity tag (mirrors the prototype). Not
@@ -639,6 +899,12 @@ export function renderReviewPage({
   const sugCount = suggestions.length;
   const totalCount = comms.length;
   const hasDisposed = comms.some((c) => c.status === 'resolved');
+  // Agent-addressed comments awaiting the human's Confirm/Reopen. The #addrNote
+  // container always renders (empty when 0) so liveRefresh can swap it in place.
+  const addressedCount = comms.filter((c) => c.status === 'addressed').length;
+  const addressedNote = addressedCount
+    ? `<div class="addr-note">${addressedCount} addressed · awaiting your confirmation</div>`
+    : '';
   // Always land the reviewer on the Comments pane (composer + empty-state prompt),
   // the most common first task; Change Brief stays available as a secondary tab.
   const railStart = 'comments';
@@ -658,11 +924,12 @@ export function renderReviewPage({
   const shippedSummaries = {};
   for (const k in roleMap) if (k !== defaultSlug) shippedSummaries[k] = roleMap[k];
   const SEAL_JS_DATA = JSON.stringify({
-    summaries: shippedSummaries, labels: roleLabels, defaultSlug, generic: isGeneric, title: title || srcName, owner: owner || null,
+    summaries: shippedSummaries, prereviews: preMap, labels: roleLabels, defaultSlug, generic: isGeneric, title: title || srcName, owner: owner || null,
     docPath, enginePath, srcName, mode, wordCount, contentHash,
     people: Array.isArray(people) ? people : [],
     taxonomy: taxonomy.map((t) => ({ slug: t.slug, label: t.label })),
-    canCommit, gitRemote, autoCommit, dirty, unshared, canPR, token,
+    canCommit, gitRemote, autoCommit, dirty, unshared, canPR, token, localApp,
+    seenBoot: seenBoot || null,
   }).replace(/</g, '\\u003c');
 
   return `<!DOCTYPE html><html lang="en" data-theme="dark"><head>
@@ -684,6 +951,9 @@ export function renderReviewPage({
   .chrome{position:sticky;top:0;z-index:50;background:var(--panel-2)}
   header.top{background:var(--panel-2);border-bottom:1px solid var(--line);position:relative;z-index:50}
   header.top .row{display:flex;align-items:center;gap:12px;padding:8px 16px;flex-wrap:wrap}
+  .backdocs{display:inline-flex;align-items:center;gap:5px;text-decoration:none;color:var(--muted);font-size:13px;font-weight:600;padding:5px 10px 5px 7px;border:1px solid var(--line-strong);border-radius:var(--r-md);margin-right:6px;transition:background var(--t-fast,.15s),color var(--t-fast,.15s)}
+  .backdocs:hover{background:var(--fill);color:var(--ink-soft)}
+  .backdocs svg{width:15px;height:15px}
   .logo{display:flex;align-items:center;gap:8px;font-weight:600;font-size:16px;color:var(--ink);letter-spacing:-.01em;text-decoration:none;cursor:pointer}
   .logo:hover{opacity:.8}
   .seal-mark{display:inline-flex;align-items:center;justify-content:center;color:var(--seal)}
@@ -844,6 +1114,7 @@ export function renderReviewPage({
   mark.cmt-hl:hover,mark.cmt-hl.active{background:#f7d98a}
   :root[data-theme="dark"] mark.cmt-hl{background:#5a4a1e;border-bottom-color:#caa23f;color:#f4f5f9}
   :root[data-theme="dark"] mark.cmt-hl:hover,:root[data-theme="dark"] mark.cmt-hl.active{background:#7a6526}
+  body.view-ide mark.cmt-hl{border-bottom:2px solid var(--amber)}   /* hosted parity: amber underline in the 3-panel view */
   .anchor{scroll-margin-top:120px}.blk{position:relative}
   .page [id^="blk-"]{scroll-margin-top:120px}
   /* ponytail: summary->doc provenance jump */
@@ -855,6 +1126,28 @@ export function renderReviewPage({
   .page [id^="blk-"].blk-ref::before{content:"";position:absolute;left:-14px;top:.25em;bottom:.25em;width:3px;border-radius:2px;background:var(--seal);opacity:.55}
   .page [id^="blk-"].blk-flash{animation:blkflash 1.5s ease}
   @keyframes blkflash{0%,100%{background:transparent}12%{background:var(--seal-soft)}}
+  /* re-review delta: blocks changed since the viewer's "Mark as reviewed" marker */
+  .page [id^="blk-"].chg{position:relative;background:var(--amber-soft);border-radius:var(--r-sm)}
+  .page [id^="blk-"].chg::before{content:"";position:absolute;left:-14px;top:.25em;bottom:.25em;width:3px;border-radius:2px;background:var(--amber);opacity:.75}
+  .seenbanner{display:flex;align-items:center;gap:10px;margin:0 0 18px;padding:8px 12px;font-size:12.5px;
+    border:1px solid var(--line-strong);border-left:3px solid var(--amber);border-radius:var(--r-md);background:var(--amber-soft);color:var(--ink-soft)}
+  .seenbanner[hidden]{display:none}
+  .seenbanner .sb-txt{flex:1;min-width:0;font-weight:var(--w-announce)}
+  .seenmark{display:inline-flex;position:absolute;top:10px;right:44px;z-index:6;align-items:center;gap:5px;padding:4px 10px;font:inherit;font-size:12px;font-weight:600;
+    border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--muted);cursor:pointer;opacity:.5;transition:opacity .12s,color .12s,border-color .12s}
+  .page:hover .seenmark,.seenmark:focus-visible{opacity:1;color:var(--ok);border-color:var(--ok-line)}
+  body.view-md .seenmark{display:none}
+  /* inline block editor (serve + owner): edit headings/paragraphs in place, like sealmd.net */
+  body.editing-on #docBody [data-editable]{border-radius:5px;cursor:text;transition:background .12s ease,box-shadow .12s ease}
+  body.editing-on #docBody [data-editable]:hover{background:var(--fill)}
+  body.editing-on #docBody [data-editable][contenteditable="true"]:focus{outline:none;background:var(--paper);box-shadow:0 0 0 2px var(--violet-soft),0 0 0 3px var(--violet-ring)}
+  /* hover "+" inserter in the gap after each block (edit mode) — add a section right there */
+  .blk-add{display:none}
+  body.editing-on .blk-add{display:block;position:relative;height:12px;margin:1px 0;cursor:pointer}
+  body.editing-on .blk-add::before{content:"";position:absolute;left:0;right:0;top:50%;height:1px;background:var(--seal);opacity:0;transition:opacity .12s ease}
+  body.editing-on .blk-add::after{content:"+";position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:19px;height:19px;line-height:17px;text-align:center;border:1px solid var(--line);border-radius:50%;background:var(--paper);color:var(--muted);font-size:14px;opacity:0;transition:opacity .12s ease,color .12s ease,border-color .12s ease}
+  body.editing-on .blk-add:hover::before{opacity:.5}
+  body.editing-on .blk-add:hover::after{opacity:1;color:var(--seal);border-color:var(--seal)}
   /* summary surface */
   .summary .lead{font-size:18px;line-height:1.55;color:var(--ink);margin:16px 0 0;font-weight:400}
   .summary .lead b,.summary .lead strong{font-weight:600}
@@ -871,6 +1164,13 @@ export function renderReviewPage({
   .summary .judge{background:var(--panel);border:0;border-left:2px solid var(--sev-high);border-radius:var(--r-sm);padding:12px 14px;margin-top:14px;color:var(--ink-soft);font-size:14px;line-height:1.55;display:flex;gap:10px;align-items:flex-start}
   .summary .judge .ji{flex-shrink:0;width:7px;height:7px;border-radius:50%;background:var(--sev-high);margin-top:7px}
   .summary .judge b,.summary .judge strong{color:var(--ink);font-weight:600}
+  /* 3-panel view: "Your call to make" reads as amber, not severity-red (hosted parity) */
+  body.view-ide .summary .judge{border-left-color:var(--amber)}
+  body.view-ide .summary .judge .ji{background:var(--amber)}
+  /* 3-panel view is narrow: stack each key decision (label above value) instead of the
+     two-column label→value split used at full width (hosted parity) */
+  body.view-ide .summary ul.keys li{flex-wrap:wrap}
+  body.view-ide .summary ul.keys li .kk{min-width:0;flex:0 0 auto}
   .summary .meta2{font-size:12px;color:var(--muted);margin-top:24px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   .summary .meta2 .sep{color:var(--line-strong)}
   .rsecs{margin-top:4px}
@@ -958,6 +1258,29 @@ export function renderReviewPage({
   .bchg-sev.med::before{background:var(--amber,#d9a800)}
   .brief-uptodate{font-size:12.5px;color:var(--muted);line-height:1.5}
   .brieffoot{font-size:11px;color:var(--muted);padding:0 16px 12px;text-align:center}
+  /* AI pre-review panel (rail, above the composer) */
+  .prerev{background:var(--paper);border:1px solid var(--card-border);border-radius:var(--r-lg);box-shadow:var(--shadow-card);padding:14px;margin-bottom:12px}
+  .prerev:empty{display:none}
+  .prerev .pr-hd{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .prerev .pr-k{font-size:11px;text-transform:uppercase;letter-spacing:.06em;font-weight:600;color:var(--muted);margin-right:auto}
+  .pr-chip{font-size:11px;font-weight:600;border-radius:var(--r-pill);padding:2px 8px;border:1px solid var(--line-strong);background:var(--fill);color:var(--muted)}
+  .pr-chip.blocker{color:var(--sev-high);background:var(--del-soft);border-color:transparent}
+  .pr-chip.warn{color:var(--amber);background:var(--amber-soft);border-color:transparent}
+  .pr-list{margin-top:4px}
+  .pr-item{display:flex;gap:8px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)}
+  .pr-item:last-child{border-bottom:0;padding-bottom:2px}
+  .pr-item.hassrc{cursor:pointer}
+  .pr-sev{flex-shrink:0;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;border-radius:var(--r-sm);padding:2px 6px;margin-top:1px;color:var(--muted);background:var(--fill)}
+  .pr-sev.blocker{color:var(--sev-high);background:var(--del-soft)}
+  .pr-sev.warn{color:var(--amber);background:var(--amber-soft)}
+  .pr-item .pr-bd{min-width:0}
+  .pr-item .pr-t{font-size:13px;font-weight:600;color:var(--ink);line-height:1.4}
+  .pr-item .pr-d{font-size:12.5px;color:var(--ink-soft);margin-top:2px;line-height:1.5}
+  .pr-empty{font-size:12.5px;color:var(--muted);margin-top:8px;line-height:1.5}
+  .pr-clear{font-size:12.5px;color:var(--ink-soft);margin-top:8px;line-height:1.5}
+  .prerev .pr-req{margin-top:8px}
+  .pr-pending{display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--ink-soft);margin-top:10px;line-height:1.45}
+  .pr-pending .sk-spin{width:14px;height:14px;border:2px solid var(--line-strong);border-top-color:var(--muted);border-radius:50%;animation:sk-spin .7s linear infinite;flex-shrink:0}
   .cmt-compose{margin-bottom:12px}
   .cmt-quote{display:flex;align-items:flex-start;gap:6px;background:var(--panel);border-left:2px solid var(--seal);padding:8px 12px;margin-bottom:8px;border-radius:var(--r-sm);font-size:12px;color:var(--ink-soft)}
   .cmt-quote[hidden]{display:none}
@@ -995,6 +1318,8 @@ export function renderReviewPage({
   .card .who-sub{font-size:11px;color:var(--muted)}
   .card .ctype{margin-left:auto;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;padding:2px 8px;border-radius:var(--r-sm);background:var(--panel);color:var(--muted)}
   .card .ctype.suggest{background:var(--seal-soft);color:var(--seal)}
+  /* 3-panel view: the type tag is plain uppercase text, not a filled pill (hosted parity) */
+  body.view-ide #cards .ctype{background:transparent;padding:0;font-size:10px;font-weight:700;color:var(--muted)}
   .card .quoted{font-size:11px;color:var(--muted);border-left:2px solid var(--line);padding:2px 0 2px 8px;margin:4px 0 8px;line-height:1.4;max-height:48px;overflow:hidden}
   .card .ctext{font-size:13px;color:var(--ink-soft);line-height:1.55}
   .card .body{font-size:13px;color:var(--ink-soft);line-height:1.5}
@@ -1009,10 +1334,20 @@ export function renderReviewPage({
   .sg-badge{font-size:10.5px;font-weight:700;border-radius:999px;padding:1px 7px;margin-left:auto}
   .sg-badge.open{background:var(--violet-soft);color:var(--violet)}
   .sg-badge.no{background:#fbeae6;color:#c1432e}
+  .sg-badge.addr{background:var(--ok-soft);color:var(--ok)}
+  .cbadge.addr{font-size:11px;color:var(--ok);margin-top:8px;font-weight:600}
+  .addr-note{background:var(--ok-soft);color:var(--ok);border-radius:8px;padding:7px 11px;font-size:12.5px;font-weight:600;margin:0 0 10px}
   .sg-q{font-size:12px;color:var(--muted);text-decoration:line-through;border-left:2px solid var(--line);padding-left:8px;margin:6px 0 3px}
   .sg-prop{font-size:14px;color:var(--ink);background:var(--violet-soft);border-radius:7px;padding:7px 10px}
   .sg-arrow{color:var(--violet);font-weight:700;margin-right:4px}
   .sg-disp{font-size:12.5px;color:var(--ink-soft);margin-top:6px}
+  /* 3-panel view (hosted parity): the rail has no always-on composer — you comment by
+     selecting text in the doc (the floating composer). It only appears here if a quote
+     is pinned into the rail. The whole-document hint is hidden with it. */
+  body.view-ide #paneComments .cmt-compose{display:none}
+  body.view-ide #paneComments .cmt-compose:has(#cmtQuote:not([hidden])){display:block}
+  body.view-ide #paneComments .cmt-summary-hint{display:none}
+  body.view-ide #paneComments .cmt-compose textarea{min-height:40px}
   /* full-doc Google-Docs margin notes */
   body.view-full #paneComments .cmt-compose,body.view-full #paneComments #railEmpty{display:none}
   body.view-full #paneComments .sg-sec{position:relative;z-index:7;margin-bottom:10px}
@@ -1022,10 +1357,28 @@ export function renderReviewPage({
   .card.flash{animation:cardflash 1s ease}
   @keyframes cardflash{0%,100%{box-shadow:var(--shadow-card)}25%{box-shadow:0 0 0 2px var(--seal)}}
   /* footer / jump / toast / composer */
+  /* header ··· More menu */
+  .hmenu{position:relative}
+  #moreBtn{font-size:16px;line-height:1;letter-spacing:1px;padding:6px 10px}
+  .hm-list{position:absolute;top:calc(100% + 4px);right:0;z-index:60;min-width:210px;background:var(--paper);border:1px solid var(--line-strong);border-radius:var(--r-md);box-shadow:var(--shadow-pop,0 6px 20px rgba(4,4,52,.12));padding:5px;display:flex;flex-direction:column;gap:1px}
+  .hm-list[hidden]{display:none}
+  .hm-list button{display:flex;align-items:center;justify-content:space-between;gap:12px;text-align:left;background:transparent;border:0;color:var(--ink);font:inherit;font-size:13px;cursor:pointer;padding:8px 10px;border-radius:var(--r-sm)}
+  .hm-list button:hover{background:var(--fill)}
+  .hm-list kbd{font-family:inherit;font-size:11px;color:var(--muted);background:var(--fill);border-radius:4px;padding:1px 5px}
+  /* ⌘K command palette */
+  .cmdk{position:fixed;inset:0;z-index:300;background:rgba(4,4,20,.42);display:flex;align-items:flex-start;justify-content:center;padding-top:14vh}
+  .cmdk[hidden]{display:none}
+  .cmdk-box{width:min(560px,92vw);background:var(--paper);border:1px solid var(--line-strong);border-radius:var(--r-lg);box-shadow:var(--shadow-pop,0 20px 60px rgba(4,4,52,.4));overflow:hidden}
+  #cmdkInput{width:100%;box-sizing:border-box;border:0;border-bottom:1px solid var(--line);background:transparent;color:var(--ink);font:inherit;font-size:15px;padding:15px 18px;outline:0}
+  .cmdk-list{max-height:min(52vh,420px);overflow-y:auto;padding:6px}
+  .cmdk-item{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:var(--r-sm);cursor:pointer;color:var(--ink);font-size:13.5px}
+  .cmdk-item .ci-cat{margin-left:auto;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+  .cmdk-item.sel,.cmdk-item:hover{background:var(--seal-soft);color:var(--seal-ink,var(--seal))}
+  .cmdk-empty{padding:16px 14px;color:var(--muted);font-size:13px}
   .offline-banner{position:fixed;top:0;left:0;right:0;z-index:200;background:#b3261e;color:#fff;text-align:center;padding:7px 14px;font-size:12.5px;font-weight:600;box-shadow:var(--shadow-card)}
   .offline-banner code{background:rgba(255,255,255,.18);border-radius:3px;padding:0 4px}
   .opt-pending{opacity:.6}
-  body.offline #cmtPost,body.offline #scPost,body.offline [data-accept],body.offline [data-dismiss],body.offline #selbtn{pointer-events:none;opacity:.45}
+  body.offline #cmtPost,body.offline #scPost,body.offline [data-accept],body.offline [data-dismiss],body.offline [data-confirm],body.offline [data-reopen],body.offline #selbtn{pointer-events:none;opacity:.45}
   body.offline #cmtInput,body.offline #scInput{opacity:.6;pointer-events:none}
   .railjump{position:fixed;right:16px;bottom:64px;z-index:81;display:none;align-items:center;gap:7px;background:var(--ink);color:var(--paper);padding:8px 12px;border-radius:var(--r-pill);font-size:12px;font-weight:600;text-decoration:none;box-shadow:var(--shadow-pop);cursor:pointer}
   .railjump:hover{background:var(--ink-press)}
@@ -1061,6 +1414,34 @@ export function renderReviewPage({
   .static-act-note code{font-size:11px;background:var(--fill);border:1px solid var(--line);border-radius:4px;padding:0 4px}
   body.can-edit .static-act-note{display:none}
   .cacc{font-size:11px;color:var(--ins);margin-top:8px;font-weight:600}
+  /* in-page inline editor toggle (serve + owner only) — the ✎ Edit button flips the doc
+     into block-by-block contenteditable editing (body.editing-on), like sealmd.net */
+  .editdoc{display:none;position:absolute;top:10px;left:10px;z-index:6;align-items:center;gap:5px;padding:4px 10px;font:inherit;font-size:12px;font-weight:600;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--paper);color:var(--muted);cursor:pointer;opacity:.5;transition:opacity .12s,color .12s,background .12s,border-color .12s}
+  body.can-edit .editdoc{display:inline-flex}
+  .page:hover .editdoc,.editdoc:focus-visible,body.editing-on .editdoc{opacity:1}
+  .editdoc:hover{color:var(--ink-soft);background:var(--fill)}
+  body.editing-on .editdoc{color:var(--seal);border-color:var(--seal-line);background:var(--seal-soft)}
+  /* Markdown source view (mode: Markdown) */
+  .docmd{display:none;flex-direction:column;gap:10px}
+  body.view-md #docBody{display:none}
+  body.view-md .docmd{display:flex}
+  body.view-md .editdoc{display:none}
+  .mdbar{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line);padding-bottom:8px}
+  .md-src{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;line-height:1.6;color:var(--ink-soft);tab-size:2}
+  /* substrip mode menu (Reviewing / Writing / Markdown) — hosted-style dropdown */
+  .modemenu{position:relative;margin-left:2px}
+  .mm-btn{display:inline-flex;align-items:center;gap:7px;background:transparent;border:0;color:var(--ink-soft);font:inherit;font-size:12.5px;font-weight:600;cursor:pointer;padding:5px 8px;border-radius:var(--r-sm)}
+  .mm-btn:hover{background:var(--fill)}
+  .mm-dot{width:7px;height:7px;border-radius:50%;background:var(--seal)}
+  body.view-md .mm-dot,body.editing-on .mm-dot{background:var(--amber)}
+  .mm-caret{width:14px;height:14px;color:var(--muted)}
+  .mm-list{position:absolute;top:calc(100% + 4px);left:0;z-index:40;min-width:230px;background:var(--paper);border:1px solid var(--line-strong);border-radius:var(--r-md);box-shadow:var(--shadow-pop,0 6px 20px rgba(4,4,52,.12));padding:5px;display:flex;flex-direction:column;gap:1px}
+  .mm-list[hidden]{display:none}   /* [hidden] must win over the explicit display */
+  .mm-list button{display:flex;flex-direction:column;align-items:flex-start;gap:1px;text-align:left;background:transparent;border:0;color:var(--ink);font:inherit;font-size:13px;font-weight:600;cursor:pointer;padding:8px 10px;border-radius:var(--r-sm)}
+  .mm-list button small{font-weight:400;font-size:11.5px;color:var(--muted)}
+  .mm-list button:hover{background:var(--fill)}
+  .mm-list button.on{background:var(--seal-soft);color:var(--seal-ink,var(--seal))}
+  .mm-list button.on small{color:var(--seal-ink,var(--seal));opacity:.8}
   /* inline reply composer (serve mode) — matches the selection composer inputs */
   .replybox{margin-top:8px}
   .replybox[hidden]{display:none}
@@ -1143,6 +1524,7 @@ export function renderReviewPage({
 <div class="chrome" id="chrome">
   <header class="top">
     <div class="row">
+      ${hubUrl ? `<a class="backdocs" href="${escapeHtml(hubUrl)}" title="Back to Documents (⌘[)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>Documents</a>` : ''}
       <a class="logo" href="https://sealmd.net" target="_blank" rel="noopener" title="Seal — sealmd.net"><span class="seal-mark">${SEAL_SVG}</span> Seal</a>
       <div class="titlewrap">
         <div class="doctitle" id="docTitle" title="${escapeHtml(title)}">${escapeHtml(title)}</div>
@@ -1151,10 +1533,20 @@ export function renderReviewPage({
       <div class="readprompt">
       </div>
       <span class="spacer"></span>
-      ${(!gitRemote && canCommit) ? `<button class="ghost" id="needRemote" title="This repo has no remote — add one (or paste a repo) to share">↗ Add a repo to share</button>` : ''}
+      ${(!gitRemote && canCommit) ? `<button class="ghost" id="needRemote" title="This document isn’t on GitHub yet — connect it to share the review">↗ Connect to GitHub to share</button>` : ''}
       <button class="ghost" id="shareBtn" title="Share this review">↗ Share</button>
-      <button class="ghost" id="themeBtn" title="Toggle theme">◐</button>
-      <span class="src" title="${mode === 'serve' ? 'local server, loopback-only + token-authenticated' : 'this file makes no network calls'}">🔒 ${mode === 'serve' ? 'local' : 'offline'}</span>
+      <button class="ghost" id="themeBtn" title="Toggle theme" aria-label="Toggle theme">◐</button>
+      ${mode === 'serve' ? `<div class="hmenu" id="moreMenu">
+        <button class="ghost" id="moreBtn" type="button" aria-haspopup="true" aria-expanded="false" title="More" aria-label="More actions">···</button>
+        <div class="hm-list" id="moreList" role="menu" hidden>
+          <button data-act="cmdk" role="menuitem">Command palette<kbd>⌘K</kbd></button>
+          <button data-act="copypath" role="menuitem">Copy document path</button>
+          <button data-act="copymd" role="menuitem">Copy Markdown source</button>
+          ${canCommit ? '<button data-act="commit" role="menuitem">Commit &amp; push</button>' : ''}
+          <button data-act="reload" role="menuitem">Reload</button>
+        </div>
+      </div>` : ''}
+      ${provChip}
     </div>
     <div class="substrip">
       ${srcChip}
@@ -1175,7 +1567,14 @@ export function renderReviewPage({
       <button data-view="summary" class="on">Summary</button>
       <button data-view="full">Full doc</button>
     </div>
-    <span class="mb-desc" id="modeBannerDesc">${mode === 'serve' ? '— live review · edits save to the sidecar.' : '— read-only export.'}</span>
+    ${mode === 'serve' ? `<div class="modemenu" id="modeMenu">
+      <button class="mm-btn" id="mmBtn" type="button" aria-haspopup="true" aria-expanded="false"><span class="mm-dot"></span><span id="mmLabel">Reviewing</span><svg class="mm-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg></button>
+      <div class="mm-list" id="mmList" role="menu" hidden>
+        <button data-mode="review" role="menuitem" class="on">Reviewing<small>Comment &amp; suggest on the document</small></button>
+        <button data-mode="write" role="menuitem">Writing<small>Edit the document text</small></button>
+        <button data-mode="markdown" role="menuitem">Markdown<small>Read the raw .md source</small></button>
+      </div>
+    </div>` : `<span class="mb-desc" id="modeBannerDesc">— read-only export.</span>`}
   </div>
 </div>
 
@@ -1183,7 +1582,7 @@ export function renderReviewPage({
   <div class="canvas-area">
     <div class="pagecol">
       <section class="summary" id="docSummary"><button class="ide-max" data-max="summary" type="button" aria-label="Expand summary panel" title="Expand / restore panel (Esc)"><svg class="mx-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg><svg class="mn-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></svg><span class="ide-max-lbl">Exit full screen</span></button>${summaryHtml}</section>
-      <article class="page" id="page"><button class="ide-max" data-max="doc" type="button" aria-label="Expand document panel" title="Expand / restore panel (Esc)"><svg class="mx-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg><svg class="mn-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></svg><span class="ide-max-lbl">Exit full screen</span></button>${fullHtml}</article>
+      <article class="page" id="page"><button class="ide-max" data-max="doc" type="button" aria-label="Expand document panel" title="Expand / restore panel (Esc)"><svg class="mx-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg><svg class="mn-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3"/></svg><span class="ide-max-lbl">Exit full screen</span></button>${mode === 'serve' ? '<button class="editdoc" id="editDoc" type="button" title="Edit the document inline">✎ Edit</button><div class="docmd" id="docMd" hidden><div class="mdbar"><span>Raw Markdown source</span><span class="spacer"></span><button class="btn ghost tiny" id="mdCopy" type="button">Copy</button></div><pre class="md-src" id="mdSrc"></pre></div>' : ''}${seenMarkBtn}${seenBanner}<div class="docbody" id="docBody">${fullHtml}</div></article>
       <div class="ide-rz" data-rz="sum" tabindex="0" role="separator" aria-orientation="vertical" aria-label="Resize summary panel"></div>
     </div>
     <aside class="rail">
@@ -1202,6 +1601,7 @@ export function renderReviewPage({
       </div>
 
       <div class="railpane${railStart === 'comments' ? ' on' : ''}" id="paneComments">
+        <div class="prerev" id="preReview">${preReviewHtml}</div>
         <div class="cmt-compose">
           <div class="cmt-quote" id="cmtQuote" hidden><span class="cq-text" id="cmtQuoteText"></span>
             <button class="cq-x" id="cmtQuoteClear" type="button" aria-label="Remove pin">&times;</button></div>
@@ -1216,6 +1616,7 @@ export function renderReviewPage({
           <pre class="cmt-out" id="cmtOut"></pre>
         </div>
         ${hasDisposed ? `<div class="cfilter" id="cFilter"><button data-cf="open" class="on">Open</button><button data-cf="dismissed">Dismissed</button><button data-cf="all">All</button></div>` : ''}
+        <div id="addrNote">${addressedNote}</div>
         <div id="suggBox">${suggestionsHtml}</div>
         <div class="cards" id="cards">${cardsHtml}</div>
         <div id="railExtra">${unanchoredNote}${railEmpty}</div>
@@ -1226,8 +1627,9 @@ export function renderReviewPage({
 
 <a class="railjump" id="railJump" href="#railSeg">Brief &amp; comments${totalCount ? `<span class="rj-count">${totalCount}</span>` : ''}</a>
 
-<div class="offline-banner" id="offlineBanner" hidden>⚠ Disconnected from <code>seal serve</code> — comments, suggestions &amp; edits are paused until it reconnects.</div>
+<div class="offline-banner" id="offlineBanner" hidden>⚠ Disconnected — ${localApp ? 'the SealMD app' : 'the review page'} went offline; comments, suggestions &amp; edits are paused until it's back.</div>
 <div class="toast" id="toast"></div>
+<div class="cmdk" id="cmdk" hidden><div class="cmdk-box"><input id="cmdkInput" type="text" placeholder="Type a command…" autocomplete="off" spellcheck="false"><div class="cmdk-list" id="cmdkList" role="listbox"></div></div></div>
 
 <div id="selbtn"><button data-act="comment">💬 Comment</button><button data-act="suggest">✎ Suggest</button></div>
 <div class="selcompose" id="selCompose" hidden>
@@ -1261,9 +1663,14 @@ function hasSummary(slug){return slug===SEAL.defaultSlug||!!SEAL.summaries[slug]
 // SECURITY: attach the per-session token to every same-origin /api/* call so the
 // server can reject anything that didn't originate from this page (CSRF defense).
 if(SEAL.token){const _f=window.fetch;window.fetch=(u,o)=>{o=o||{};if(typeof u==='string'&&u.startsWith('/api/')){o.headers={...(o.headers||{}),'x-seal-token':SEAL.token};}return _f(u,o);};}
+// Theme rides a COOKIE, not localStorage: every review server gets a fresh port and
+// localStorage is per-origin (port included), so the choice never stuck across docs.
+// Cookies ignore the port — one choice covers the hub and every review page.
 const root=document.documentElement, tk='seal-theme';
-try{const s=localStorage.getItem(tk); if(s) root.setAttribute('data-theme',s);}catch(e){}
-document.getElementById('themeBtn').onclick=()=>{const n=root.getAttribute('data-theme')==='dark'?'light':'dark';root.setAttribute('data-theme',n);try{localStorage.setItem(tk,n)}catch(e){}};
+function themeGet(){try{const m=document.cookie.match(/(?:^|; )seal-theme=(dark|light)/);if(m)return m[1];return localStorage.getItem(tk);}catch(e){return null;}}
+function themeSet(n){try{document.cookie='seal-theme='+n+';path=/;max-age=31536000';localStorage.setItem(tk,n);}catch(e){}}
+try{const s=themeGet(); if(s) root.setAttribute('data-theme',s);}catch(e){}
+document.getElementById('themeBtn').onclick=()=>{const n=root.getAttribute('data-theme')==='dark'?'light':'dark';root.setAttribute('data-theme',n);themeSet(n);};
 
 var body=document.body, page=document.getElementById('page'),
     cardsEl=document.getElementById('cards'), workspace=document.getElementById('workspace');
@@ -1418,6 +1825,7 @@ function applyRole(slug){
   const wrap=document.createElement('div');wrap.id='sumReady';wrap.innerHTML=summaryFor(slug);
   pick.parentNode.appendChild(wrap);
   setActiveRole(slug,displayLabel(slug));
+  updatePrereview(slug,labelFor(slug));
   try{sessionStorage.setItem('seal-role',slug)}catch(e){}
 }
 // No live generation, no spinner, no polling: hand the user the EXACT command to
@@ -1434,6 +1842,7 @@ function showPasteCommand(label,near){
   const wrap=document.createElement('div');wrap.id='sumReady';wrap.innerHTML=summaryFor(near);
   pick.parentNode.appendChild(wrap);
   setActiveRole(near,label);
+  updatePrereview(slugifyRole(label)||near,label);
 }
 
 // Serve: generate the summary right here — POST /api/role, the server shells out
@@ -1442,18 +1851,24 @@ function showPasteCommand(label,near){
 function generateRoleLive(label,near){
   const {pick}=clearAfterPicker();if(!pick)return;
   const note=document.createElement('div');note.className='rolenote';
-  note.innerHTML='<span>Generating <b>'+escapeText(label)+'</b> summary with your local Claude — usually under a minute. Meanwhile you\\'re seeing <b>'+escapeText(labelFor(near))+'</b>.</span>';
+  note.innerHTML='<span class="sk-spin"></span><span>Generating the <b>'+escapeText(label)+'</b> summary — usually under a minute. Meanwhile you\\'re seeing <b>'+escapeText(labelFor(near))+'</b>.</span>';
   pick.after(note);
   const wrap=document.createElement('div');wrap.id='sumReady';wrap.innerHTML=summaryFor(near);
   pick.parentNode.appendChild(wrap);
   setActiveRole(near,label);
+  updatePrereview(slugifyRole(label)||near,label);
+  // On failure: the desktop app has its own AI, so a paste-into-Claude-Code fallback
+  // makes no sense there — just report the error (hosted behaves the same way).
+  // server-side generation errors keep their own message; a NETWORK failure goes
+  // through netFail so the surface name matches the chip (never a raw e.message)
+  const onFail=(msg)=>{note.remove();if(msg)toast(msg);if(!SEAL.localApp)showPasteCommand(label,near);else applyRole(near);};
   fetch('/api/role',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({role:label})})
     .then(r=>r.json())
     .then(j=>{
       if(j.ok){try{sessionStorage.setItem('seal-role',slugifyRole(label))}catch(e){}location.reload();}
-      else{note.remove();toast('Error: '+(j.error||'generation failed'));showPasteCommand(label,near);}
+      else onFail(j.error||'The summary didn\\'t generate — try that role again.');
     })
-    .catch(e=>{note.remove();toast('Error: '+e.message);showPasteCommand(label,near);});
+    .catch(e=>{netFail(e,"the summary didn't generate.");onFail(null);});
 }
 
 // The single role-switch entry point (reused by .rp-opt clicks and #lensForm submit).
@@ -1492,6 +1907,33 @@ document.getElementById('docSummary').addEventListener('submit',e=>{
 document.addEventListener('click',e=>{if(!e.target.closest('.rolepick'))closeRolePick();});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeRolePick();});
 // The active role + its summary body render server-side; no initial JS pass needed.
+
+// ---- AI pre-review panel: follows the active role ----
+// SEAL.prereviews[slug] holds each role's ready panel HTML (the default role's is
+// also baked into #preReview server-side). A role with no stored findings shows the
+// "Run AI pre-review" affordance in serve mode; a static export shows nothing
+// (.prerev:empty collapses). The request POSTs /api/prereview, which queues the
+// role for the AI console; the fulfilled findings bump summary_sig -> page reload.
+var PREREV_REQ=${JSON.stringify(mode === 'serve' ? PREREV_REQ_HTML : '')};
+var PREREV_SLUG=SEAL.defaultSlug,PREREV_LABEL=labelFor(SEAL.defaultSlug);
+function updatePrereview(slug,label){
+  PREREV_SLUG=slug;PREREV_LABEL=label||labelFor(slug);
+  var el=document.getElementById('preReview');if(!el)return;
+  el.innerHTML=SEAL.prereviews[slug]||(SEAL.mode==='serve'?PREREV_REQ:'');
+}
+function requestPrereview(){
+  var el=document.getElementById('preReview');if(!el||SEAL.mode!=='serve')return;
+  var slug=PREREV_SLUG,label=PREREV_LABEL;
+  el.innerHTML='<div class="pr-hd"><span class="pr-k">Pre-review</span></div><div class="rolenote"><span class="sk-spin"></span><span>Pre-reviewing for <b>'+escapeText(label)+'</b> — findings appear here when the agent finishes.</span></div>';
+  fetch('/api/prereview',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({role:label})})
+    .then(r=>r.json())
+    .then(j=>{
+      if(j.ok&&j.status==='ready'){location.reload();return;}
+      if(!j.ok){updatePrereview(slug,label);toast(j.error||"the pre-review didn't start.");}
+    })
+    .catch(e=>{updatePrereview(slug,label);netFail(e,"the pre-review didn't start.");});
+}
+document.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('.pr-req');if(b)requestPrereview();});
 
 // ---- bidirectional anchor <-> comment focus ----
 function cleanQuote(s){return String(s||'').replace(/[*_\`]/g,'').replace(/\\s+/g,' ').trim();}
@@ -1576,15 +2018,95 @@ async function liveRefresh(){
     const html=await (await fetch('/',{credentials:'same-origin'})).text();
     const doc=new DOMParser().parseFromString(html,'text/html');
     const repl=(id)=>{const a=document.getElementById(id),b=doc.getElementById(id);if(a&&b)a.innerHTML=b.innerHTML;};
-    repl('cards');repl('suggBox');repl('railExtra');repl('page');
+    repl('cards');repl('suggBox');repl('addrNote');repl('railExtra');repl('page');
     const nc=doc.getElementById('cmtCnt'),cc=document.getElementById('cmtCnt');
     if(nc&&cc){cc.textContent=nc.textContent;cc.style.display=(nc.textContent&&nc.textContent!=='0')?'':'none';}
     const ns=doc.getElementById('sugCnt'),cs=document.getElementById('sugCnt');
     if(ns&&cs){cs.textContent=ns.textContent;cs.style.display=ns.style.display;}
     try{setPane('comments');}catch(_){}
-    highlightAnchors();scheduleAlign();markReferencedBlocks();
+    highlightAnchors();scheduleAlign();markReferencedBlocks();seenApply();
   }catch(e){window.__sealReloading=true;location.reload();}
 }
+
+// ---- re-review delta: highlight what changed since the viewer's marker ----
+// Serve only: SEAL.seenBoot = { ids (current block ids, index === blk-N), infos
+// (current [{id,text,type}] for the similarity pairing), viewers (name -> {block_ids,
+// blocks, at}) }. The viewer is the same localStorage identity that comments are
+// attributed with. Static exports bake the delta server-side (seal render --as "Name"),
+// so seenApply no-ops there (no seenBoot).
+var seenCycle=-1;
+// Similarity pairing mirror of render-core seenDelta / hosted computeSeenDelta: a seen
+// block that vanished is only cancelled (an in-place edit, not a removal) when an added
+// block of the SAME type shares >= 0.5 of its words.
+function seenWordSet(t){var m=(''+(t||'')).toLowerCase().match(/[a-z0-9]+/g)||[],s={},i;for(i=0;i<m.length;i++)s[m[i]]=1;return s;}
+function seenSim(a,b){var A=seenWordSet(a),B=seenWordSet(b),ak=Object.keys(A),bk=Object.keys(B);if(!ak.length&&!bk.length)return 1;var inter=0,i;for(i=0;i<ak.length;i++)if(B[ak[i]])inter++;var u=ak.length+bk.length-inter;return u?inter/u:0;}
+function seenRemoved(curInfos,seenBlocks,curSet,seenSet){
+  var added=curInfos.filter(function(b){return !seenSet[b.id];});
+  var rem=seenBlocks.filter(function(b){return !curSet[b.id];});
+  var paired=added.map(function(){return false;}),count=0;
+  rem.forEach(function(r){
+    var best=-1,bestSim=0,i;
+    for(i=0;i<added.length;i++){if(paired[i]||added[i].type!==r.type)continue;var sim=seenSim(r.text,added[i].text);if(sim>bestSim){bestSim=sim;best=i;}}
+    if(best>=0&&bestSim>=0.5){paired[best]=true;return;}
+    count++;
+  });
+  return count;
+}
+function seenApply(){
+  var boot=SEAL.seenBoot,banner=document.getElementById('seenBanner');
+  if(!boot||!banner)return;
+  var viewer='';try{viewer=(localStorage.getItem('seal-author')||'').trim()}catch(_){}
+  var marker=viewer&&boot.viewers?boot.viewers[viewer]:null;
+  if(!marker){banner.hidden=true;return;}
+  var seenIds=marker.block_ids||[];
+  var had={};seenIds.forEach(function(id){had[id]=1;});
+  var cur={};boot.ids.forEach(function(id){cur[id]=1;});
+  var changed=[];boot.ids.forEach(function(id,i){if(!had[id])changed.push(i);});
+  var removed;
+  if(boot.infos&&marker.blocks){
+    removed=seenRemoved(boot.infos,marker.blocks,cur,had);
+  }else{
+    var addedAt={};changed.forEach(function(i){addedAt[i]=1;});
+    removed=0;seenIds.forEach(function(id,i){if(!cur[id]&&!addedAt[i])removed++;});
+  }
+  changed.forEach(function(i){var el=document.getElementById('blk-'+i);if(el)el.classList.add('chg');});
+  if(!changed.length&&!removed){banner.hidden=true;return;}
+  var t=document.getElementById('seenTxt');
+  if(t)t.textContent=changed.length===0?(removed+' block'+(removed===1?'':'s')+' removed since your last review'):(changed.length+' block'+(changed.length===1?'':'s')+' changed since your last review'+(removed?' ('+removed+' removed)':''));
+  var nx=document.getElementById('seenNext');if(nx)nx.style.display=changed.length?'':'none';
+  banner.hidden=false;
+}
+function seenNextJump(){
+  var blks=page?page.querySelectorAll('.docbody .chg'):[];
+  if(!blks.length)return;
+  seenCycle=(seenCycle+1)%blks.length;
+  var el=blks[seenCycle];
+  if(!body.classList.contains('view-full'))setView('full');
+  el.classList.remove('blk-flash');void el.offsetWidth;el.classList.add('blk-flash');
+  if(el.scrollIntoView)el.scrollIntoView({behavior:'smooth',block:'center'});
+}
+async function seenMarkReviewed(){
+  var viewer='';try{viewer=(localStorage.getItem('seal-author')||'').trim()}catch(_){}
+  if(!viewer){
+    viewer=(prompt('Your name — so the next open can highlight what changed for you:')||'').trim();
+    if(!viewer)return;
+    try{localStorage.setItem('seal-author',viewer)}catch(_){}
+  }
+  try{
+    var j=await(await fetch('/api/seen',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({viewer:viewer})})).json();
+    if(!j.ok){toast('Error: '+(j.error||'failed'));return;}
+    if(SEAL.seenBoot){if(!SEAL.seenBoot.viewers)SEAL.seenBoot.viewers={};SEAL.seenBoot.viewers[viewer]={block_ids:SEAL.seenBoot.ids.slice(),blocks:SEAL.seenBoot.infos?SEAL.seenBoot.infos.slice():undefined,at:new Date().toISOString()};}
+    var banner=document.getElementById('seenBanner');if(banner)banner.hidden=true;
+    if(page)page.querySelectorAll('.docbody .chg').forEach(function(el){el.classList.remove('chg');});
+    seenCycle=-1;
+    toast('Marked as reviewed — the next time this document changes, the changed blocks are highlighted for you');
+  }catch(e){netFail(e,"that didn't save.");}
+}
+document.addEventListener('click',function(e){
+  if(e.target.closest&&e.target.closest('#seenNext')){e.preventDefault();seenNextJump();return;}
+  if(e.target.closest&&e.target.closest('#seenMark')){e.preventDefault();seenMarkReviewed();return;}
+});
+if(SEAL.mode==='serve')seenApply();
 
 // ---- optimistic comment append (zero network round-trip before it shows) ----
 // Render the new comment card from what the user typed, drop it in instantly, then
@@ -1602,7 +2124,9 @@ function optCard(c){
     +'<div style="min-width:0"><div class="who-name">'+escapeText(c.author)+'</div><div class="who-sub">open</div></div>'
     +'<span class="ctype">comment</span></div>'
     +quoted+'<div class="ctext">'+escapeText(c.body)+'</div>'
-    +'<div class="cactions owneract"><button class="btn ghost tiny" data-dismiss="'+escapeText(c.id)+'">Dismiss</button></div>'
+    // 'data-repl'+'y=' split: the static export ships this JS source and pins that the
+    // literal string data-reply= never appears there (no Reply affordance offline).
+    +'<div class="cactions owneract"><button class="btn ghost tiny" data-repl'+'y="'+escapeText(c.id)+'">Reply</button><button class="btn ghost tiny" data-dismiss="'+escapeText(c.id)+'">Dismiss</button></div>'
     +'</div>';
 }
 function avLetters(n){return String(n||'?').trim().split(/\\s+/).map(w=>w[0]||'').join('').slice(0,2).toUpperCase()||'?';}
@@ -1624,6 +2148,7 @@ function confirmOpt(tmpId,realId){
       const mk=page&&page.querySelector('mark.cmt-hl[data-anchor="'+CSS.escape(tmpId)+'"]');if(mk)mk.setAttribute('data-anchor',realId);
     }
     const ds=el.querySelector('[data-dismiss]');if(ds)ds.setAttribute('data-dismiss',realId);
+    const rp=el.querySelector('[data-reply]');if(rp)rp.setAttribute('data-reply',realId);
   }
 }
 function removeOpt(tmpId){const el=document.getElementById('card-'+tmpId);if(el)el.remove();bumpCount(-1);
@@ -1640,7 +2165,7 @@ function setOnline(on){
   on=!!on;if(ONLINE===on)return;ONLINE=on;
   document.body.classList.toggle('offline',!on);
   const b=document.getElementById('offlineBanner');if(b)b.hidden=on;
-  if(!on)toast('Disconnected — comments paused until seal serve is back');
+  if(!on)toast('Disconnected — comments are paused until '+surfaceName()+' is back');
   else toast('Reconnected');
 }
 // last doc hash + summary signature the page is showing
@@ -1654,6 +2179,9 @@ async function pingServe(){
     // Doc content OR a regenerated brief (summary_sig) → full reload so the Summary
     // view, role brief, drift badge, and SEAL.contentHash all update (liveRefresh
     // only swaps the Full-doc body + comments). Preserve pane + scroll across it.
+    // Don't reload while the owner is editing the doc — our own autosaves change the
+    // hash; adopt the new hash silently so we don't clobber the open editor.
+    if(body.classList.contains('editing-on')){ if(j){if(j.hash)SEEN_HASH=j.hash;if(j.summary_sig!=null)SEEN_SUM=j.summary_sig;} return; }
     if(j&&((j.hash&&j.hash!==SEEN_HASH)||(j.summary_sig!=null&&j.summary_sig!==SEEN_SUM))&&!document.hidden){
       SEEN_HASH=j.hash;SEEN_SUM=j.summary_sig;
       try{var _p=document.querySelector('#railSeg button.on');if(_p)sessionStorage.setItem('seal-pane',_p.dataset.pane);sessionStorage.setItem('seal-scroll',String(window.scrollY));}catch(_){}
@@ -1734,10 +2262,16 @@ function buildAgent(){const who=cAuthor||'me';const q=curQuote?(' on "'+curQuote
 function buildCli(){const a=['comment','--in',shq(SEAL.docPath),'--author',shq(cAuthor||'me')];if(curQuote)a.push('--anchor',shq(curQuote));if(curMode==='suggest')a.push('--suggest',shq(scSuggest.value.trim()));a.push('--body',shq(scInput.value.trim()));return 'node '+shq(SEAL.enginePath)+' '+a.join(' ');}
 const TOAST_CHECK=${JSON.stringify(ICONS.check)};
 function toast(m,spin){const t=document.getElementById('toast');t.innerHTML=(spin?'<span class="sk-spin"></span>':'<span class="ts">'+TOAST_CHECK+'</span>')+'<span>'+escapeText(m)+'</span>';t.classList.add('on');setTimeout(()=>t.classList.remove('on'),1900);}
+// Every network-failure toast names the SAME surface the provenance chip does:
+// "the SealMD app" when this page belongs to the app, else the mode-agnostic
+// "the review page" (the disconnect banner's term). Raw errors go to the
+// console for debugging — never into a toast a non-technical reviewer reads.
+function surfaceName(){return SEAL.localApp?'the SealMD app':'the review page';}
+function netFail(e,what){console.error(e);setOnline(false);toast("Couldn't reach "+surfaceName()+" — "+what+" Check it's still running, then try again.");}
 scPost.onclick=async()=>{
   try{localStorage.setItem('seal-author',cAuthor)}catch(e){}
   if(isServe){
-    if(!ONLINE){toast('Disconnected — reconnect seal serve to comment');return;}
+    if(!ONLINE){toast('Disconnected — comments are paused until '+surfaceName()+' is back');return;}
     const bodyTxt=scInput.value.trim();const anchor=curQuote||null;
     // Suggestions: server owns the (tracked-change) markup → POST then liveRefresh.
     if(curMode==='suggest'){
@@ -1745,7 +2279,7 @@ scPost.onclick=async()=>{
       try{const res=await fetch('/api/comment',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)});const j=await res.json();
         if(j.ok){toast('Suggestion sent');sc.hidden=true;scInput.value='';scSuggest.value='';liveRefresh();}
         else toast('Error: '+(j.error||'unknown'));}
-      catch(e){setOnline(false);toast('Server error: '+e.message);}
+      catch(e){setOnline(false);netFail(e,"that didn't save.");}
       return;
     }
     // Comment: optimistic — show instantly, POST in the background, reconcile/rollback.
@@ -1755,7 +2289,7 @@ scPost.onclick=async()=>{
     try{const res=await fetch('/api/comment',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({author:cAuthor||'me',body:bodyTxt,anchor})});const j=await res.json();
       if(j.ok){confirmOpt(tmp,j.id);toast('Comment saved');}
       else{removeOpt(tmp);toast('Error: '+(j.error||'unknown'));}}
-    catch(e){removeOpt(tmp);setOnline(false);toast('Server error: '+e.message);}
+    catch(e){removeOpt(tmp);setOnline(false);netFail(e,"that didn't save.");}
     return;
   }
   const txt=buildAgent();
@@ -1775,13 +2309,13 @@ if(cmtPost){
     try{localStorage.setItem('seal-author',who)}catch(e){}
     const bodyTxt=cmtInput.value.trim();if(!bodyTxt){cmtInput.focus();return;}
     if(isServe){
-      if(!ONLINE){toast('Disconnected — reconnect seal serve to comment');return;}
+      if(!ONLINE){toast('Disconnected — comments are paused until '+surfaceName()+' is back');return;}
       const tmp='tmp-'+(++optSeq);appendOpt({id:tmp,author:who,body:bodyTxt,anchor:null});
       cmtInput.value='';
       try{const res=await fetch('/api/comment',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({author:who,body:bodyTxt,anchor:null})});const j=await res.json();
         if(j.ok){confirmOpt(tmp,j.id);toast('Comment saved');}
         else{removeOpt(tmp);cmtInput.value=bodyTxt;toast('Error: '+(j.error||'unknown'));}}
-      catch(e){removeOpt(tmp);cmtInput.value=bodyTxt;setOnline(false);toast('Server error: '+e.message);}
+      catch(e){removeOpt(tmp);cmtInput.value=bodyTxt;setOnline(false);netFail(e,"that didn't save.");}
       return;
     }
     const txt='seal-review: comment — "'+bodyTxt+'" (by '+who+')';
@@ -1875,18 +2409,25 @@ function renderShare(){
       '<div class="sharebtns">'+
         '<button class="btn primary tiny" id="copyAllCmts">Copy all my comments</button>'+
         '<button class="btn ghost tiny" id="emailCmts">Email to owner</button></div></div>';
-    html+='<div class="opt"><b>📄 Forward this file</b><p>This whole page is one HTML file — email or Slack the file itself. It opens offline, nothing to install. For a live page where everyone\\'s comments land in one place, run <code>seal serve</code> in the doc folder.</p></div>';
+    html+='<div class="opt"><b>📄 Forward this file</b><p>This whole page is one HTML file — email or Slack the file itself. It opens offline, nothing to install. For a live page where everyone\\'s comments land in one place, open the document in SealMD (or run <code>seal serve</code> in the doc folder).</p></div>';
   }
-  // Public read-only link — one click in serve (POST /api/share; consent notice on
-  // first use, then silent). Static export falls back to the paste command.
+  // Public read-only share link. Needs a sealmd.net account, but only ONCE: the
+  // first "Get public link" opens the browser to sign in (Google or an email
+  // magic link) and stores a token in ~/.seal/token — every share after that is
+  // silent. So it's offered even in the desktop app.
   if(isServe){
-    html+='<div class="opt"><b>🔗 Public web link</b><p>Puts a read-only copy of the doc on sealmd.net for ~2 weeks — send the URL to anyone.</p>'+
+    const note = SEAL.localApp ? '<span class="sh-note"> First time: a browser tab opens to sign in once (Google or email) — then every link is one click.</span>' : '';
+    html+='<div class="opt"><b>🔗 Public web link</b><p>Puts a read-only copy of the doc on sealmd.net for ~2 weeks — send the URL to anyone.'+note+'</p>'+
       '<div id="shareLinkRow" class="sharebtns"><button class="btn primary tiny" id="shareLinkGo">Get public link</button></div></div>';
   }else{
     html+='<div class="opt"><b>🔗 Public web link</b><p>Puts a read-only copy of the doc on sealmd.net for ~2 weeks — send the URL to anyone. Needs <code>SEAL_API_TOKEN</code>. Run in your terminal or ask your agent:</p>'+
       '<div class="sharebtns"><code class="pastecmd">seal share</code><button class="btn ghost tiny" data-copycmd="seal share">Copy</button></div></div>';
   }
-  html+='<div class="opt"><b>🌐 Publish for real sign-off</b><p>When approvals matter: <code>seal publish</code> puts the doc on <a href="https://sealmd.net" target="_blank" rel="noopener">sealmd.net</a> — reviewers open one link, sign in once, and every approval is tied to a verified identity. No install for them.</p></div>';
+  // Identity-verified sign-off (Publish) is hosted-only and heavier — hide it in
+  // the desktop app to keep the local surface about sharing, not approval.
+  if(!SEAL.localApp){
+    html+='<div class="opt"><b>🌐 Publish for real sign-off</b><p>When approvals matter: <code>seal publish</code> puts the doc on <a href="https://sealmd.net" target="_blank" rel="noopener">sealmd.net</a> — reviewers open one link, sign in once, and every approval is tied to a verified identity. No install for them.</p></div>';
+  }
   b.innerHTML=html;
   const prGo=document.getElementById('prGo');
   if(prGo)prGo.onclick=async()=>{
@@ -1896,7 +2437,7 @@ function renderShare(){
         const pc=document.getElementById('prCopy');if(pc)pc.onclick=()=>navigator.clipboard.writeText(j.url).then(()=>toast('PR link copied'));
         toast(j.created?'PR opened ✓':'PR updated ✓');}
       else{toast('Error: '+(j.error||'PR failed'));prGo.textContent='Commit & open PR';prGo.disabled=false;}}
-    catch(e){toast('Error: '+e.message);prGo.textContent='Commit & open PR';prGo.disabled=false;}
+    catch(e){netFail(e,"the PR didn't open.");prGo.textContent='Commit & open PR';prGo.disabled=false;}
   };
   // One-click public link: first POST returns needs_consent + notice → inline
   // confirm; second POST (confirm:true) uploads and hands back the link.
@@ -1910,7 +2451,7 @@ function renderShare(){
       document.getElementById('shareLinkRetry').onclick=()=>renderShare();};
     const post=async confirm=>{
       try{return await(await fetch('/api/share',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(confirm?{confirm:true}:{})})).json();}
-      catch(e){return {ok:false,error:e.message};}};
+      catch(e){console.error(e);return {ok:false,error:"Couldn't reach "+surfaceName()+" — check it's still running."};}};
     // agreed: the consent click sticks for this dialog session, so the auto-retry
     // after browser-connect goes straight to upload instead of re-asking.
     let agreed=false,connPoll=null;
@@ -1919,7 +2460,7 @@ function renderShare(){
       stopPoll();
       row.innerHTML='<p style="color:var(--muted);font-size:12px">Working…</p>';
       const j=await post(agreed);
-      if(!j.ok){if(j.code==='no_token'){connectUI();return;}fail(j.error||'share failed');return;}
+      if(!j.ok){if(j.code==='no_token'){connectUI();return;}fail(j.error||'Share failed — try again');return;}
       if(j.url){showLink(j);return;}
       if(j.needs_consent){
         // the notice's CTA sentence is for the CLI; here the button IS the CTA
@@ -1931,7 +2472,7 @@ function renderShare(){
           const k=await post(true);
           if(k.ok&&k.url)showLink(k);
           else if(k.code==='no_token')connectUI();
-          else fail(k.error||'share failed');
+          else fail(k.error||'Share failed — try again');
         };
       }
     };
@@ -1942,8 +2483,8 @@ function renderShare(){
         '<button class="btn primary tiny" id="connGo">Connect sealmd.net account</button>';
       document.getElementById('connGo').onclick=async()=>{
         const g=document.getElementById('connGo');g.textContent='Waiting for the other tab…';g.disabled=true;
-        let s;try{s=await(await fetch('/api/connect/start',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).json();}catch(e){s={ok:false,error:e.message};}
-        if(!s.ok){fail(s.error||'could not start connect');return;}
+        let s;try{s=await(await fetch('/api/connect/start',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).json();}catch(e){console.error(e);s={ok:false,error:"Couldn't reach "+surfaceName()+" — check it's still running."};}
+        if(!s.ok){fail(s.error||"Couldn't start the sign-in — try again");return;}
         window.open(s.url,'_blank','noopener');
         row.insertAdjacentHTML('beforeend',
           '<p style="font-size:12px;color:var(--muted);margin-top:10px">Tab did not connect? Paste the token here instead:</p>'+
@@ -1953,12 +2494,12 @@ function renderShare(){
           const v=document.getElementById('connTok').value.trim();if(!v)return;
           try{const t=await(await fetch('/api/connect/token',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token:v})})).json();
             if(t.ok){toast('Token saved ✓');runShare();}else toast('Error: '+(t.error||'invalid token'));}
-          catch(e){toast('Error: '+e.message);}
+          catch(e){netFail(e,"the token didn't save.");}
         };
         const t0=Date.now();
         connPoll=setInterval(async()=>{
           if(!row.isConnected){stopPoll();return;}
-          if(Date.now()-t0>5*60*1000){stopPoll();fail('connect timed out — try again');return;}
+          if(Date.now()-t0>5*60*1000){stopPoll();fail('Sign-in timed out — try again');return;}
           try{const st=await(await fetch('/api/connect/status')).json();
             if(st.connected){stopPoll();toast('sealmd.net connected ✓');runShare();}}catch(e){}
         },2000);
@@ -1975,7 +2516,7 @@ function renderShare(){
     try{const j=await(await fetch('/api/autocommit',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({on:next})})).json();
       if(j&&j.ok){SEAL.autoCommit=j.auto_commit;autoPush.checked=j.auto_commit;if(j.auto_commit){const sn=document.getElementById('shareNudge');if(sn)sn.hidden=true;}toast(j.auto_commit?'Auto push on — sidecar pushed after each change':'Auto push off');}
       else{autoPush.checked=!next;toast('Error: '+((j&&j.error)||'failed'));}}
-    catch(e){autoPush.checked=!next;toast('Error: '+e.message);}
+    catch(e){autoPush.checked=!next;netFail(e,"the setting didn't change.");}
     finally{autoPush.disabled=false;if(autoPushLbl)autoPushLbl.removeAttribute('aria-disabled');}
   };
   // Copy the ready-to-send note (no visible text box).
@@ -2039,12 +2580,246 @@ document.getElementById('shareBtn').onclick=()=>{renderShare();shareDlg.hidden=f
 
 // ---- owner actions: accept suggestion / dismiss comment / edit the doc ----
 if(isServe)document.body.classList.add('can-edit');
+
+// ---- in-page INLINE editor: the ✎ Edit button flips the doc into block-by-block
+// contenteditable editing (like sealmd.net), not a raw-markdown textarea. Every top-level
+// block carries data-md (its source markdown); headings + single-line paragraphs also carry
+// data-editable and become contenteditable in edit mode. collectMarkdown rebuilds the whole
+// doc from data-md, swapping only the blocks the owner touched. A debounced autosave POSTs
+// it to /api/doc with defer_commit:true (writes the file, skips the commit); leaving edit
+// mode fires one final non-deferred save so the server auto-commits it. ----
+var editDirty=false,editSaveT=null,editSaving=false,editSavePending=false;
+function editDocBody(){return document.getElementById('docBody');}
+function editableBlocks(){var d=editDocBody();return d?d.querySelectorAll('[data-editable]'):[];}
+function editSetLabel(state){
+  var b=document.getElementById('editDoc');if(!b)return;
+  if(state==='saving'){b.textContent='Saving…';return;}
+  if(state==='error'){b.textContent='Save failed';return;}
+  b.textContent=body.classList.contains('editing-on')?'✓ Done':'✎ Edit';
+}
+// The block's editable plain text (textContent minus any comment-count chip), trimmed.
+function editBlockText(blk){var c=blk.cloneNode(true);[].forEach.call(c.querySelectorAll('.blk-cn'),function(x){x.remove();});return (c.textContent||'').trim();}
+function editBlockToMd(blk){
+  var orig=blk.getAttribute('data-md')||'';
+  if(blk.getAttribute('data-dirty')!=='1')return orig;
+  var txt=editBlockText(blk);var h=orig.match(/^#{1,6}/);
+  return h?h[0]+' '+txt:txt;
+}
+function editCollectMarkdown(){
+  var d=editDocBody();if(!d)return null;
+  var bs=d.querySelectorAll('[data-md]');if(!bs.length)return null;
+  var parts=[];
+  for(var i=0;i<bs.length;i++){
+    var b=bs[i];
+    if(b.getAttribute('data-newsec')==='1'&&b.getAttribute('data-dirty')!=='1')continue; // untouched placeholder — skip
+    parts.push(editBlockToMd(b));
+  }
+  return parts.join('\\n\\n');
+}
+function editSaveDoc(commit){
+  if(!isServe)return;
+  if(!ONLINE){editSetLabel('error');toast('Disconnected — wait for '+surfaceName()+' to come back, then try again');return;}
+  if(editSaving){editSavePending=true;return;}
+  var md=editCollectMarkdown();if(md==null)return;
+  editSaving=true;editSetLabel('saving');
+  fetch('/api/doc',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({markdown:md,defer_commit:!commit})})
+    .then(function(r){return r.json();})
+    .then(function(j){
+      editSaving=false;
+      if(j&&j.ok){
+        var bs=editableBlocks();
+        for(var i=0;i<bs.length;i++){if(bs[i].getAttribute('data-dirty')==='1'){bs[i].setAttribute('data-md',editBlockToMd(bs[i]));bs[i].removeAttribute('data-dirty');}}
+        editDirty=false;editSetLabel('saved');
+        if(editSavePending){editSavePending=false;editScheduleSave();}
+        else if(commit){toast('Document saved');}
+      }else{editSavePending=false;editSetLabel('error');toast('Save failed: '+((j&&j.error)||'error'));}
+    })
+    .catch(function(e){editSaving=false;editSetLabel('error');netFail(e,"your edit wasn't saved.");});
+}
+function editScheduleSave(){clearTimeout(editSaveT);editSaveT=setTimeout(function(){editSaveDoc(false);},1200);}
+// a hover "+" inserter sits in the gap after each block (edit mode) to add a section there
+function editEnsureInserters(){
+  var d=editDocBody();if(!d)return;
+  var bs=d.querySelectorAll(':scope > *');
+  for(var i=0;i<bs.length;i++){var b=bs[i];
+    if(b.classList&&b.classList.contains('blk-add'))continue;
+    var nx=b.nextSibling;if(nx&&nx.classList&&nx.classList.contains('blk-add'))continue;
+    var ins=document.createElement('div');ins.className='blk-add';ins.setAttribute('title','Add a section here');ins.setAttribute('aria-label','Add a section here');
+    b.parentNode.insertBefore(ins,b.nextSibling);
+  }
+}
+function editRemoveInserters(){var d=editDocBody();if(!d)return;[].forEach.call(d.querySelectorAll('.blk-add'),function(x){x.remove();});}
+function editNewBlock(tag,text,md){
+  var el=document.createElement(tag);el.textContent=text;
+  el.setAttribute('data-editable','1');el.setAttribute('data-md',md);el.setAttribute('data-newsec','1');
+  if(body.classList.contains('editing-on'))el.setAttribute('contenteditable','true');
+  return el;
+}
+function editInsertSectionAfter(ad){
+  var d=editDocBody();if(!d)return;
+  var h=editNewBlock('h2','New section','## New section'),p=editNewBlock('p','Write here…','Write here…');
+  d.insertBefore(p,ad.nextSibling);d.insertBefore(h,ad.nextSibling);
+  editEnsureInserters();editDirty=true;
+  try{h.focus();var r=document.createRange();r.selectNodeContents(h);r.collapse(false);var s=window.getSelection();s.removeAllRanges();s.addRange(r);}catch(_){}
+}
+// drop any new section the owner added but left as untouched placeholder text
+function editCleanupNewSections(){
+  var d=editDocBody();if(!d)return;
+  [].forEach.call(d.querySelectorAll('[data-newsec]'),function(b){
+    var t=(b.textContent||'').trim();
+    if(b.getAttribute('data-dirty')!=='1'&&(t===''||t==='New section'||t==='Write here…'))b.remove();
+    else b.removeAttribute('data-newsec');
+  });
+}
+function editSetBlocksEditable(on){
+  var bs=editableBlocks();
+  for(var i=0;i<bs.length;i++){if(on)bs[i].setAttribute('contenteditable','true');else bs[i].removeAttribute('contenteditable');}
+  if(on)editEnsureInserters();
+}
+// keep the substrip mode-menu label in sync when edit mode is toggled from the ✎ button
+function editSyncModeLabel(m){
+  var list=document.getElementById('mmList'),lbl=document.getElementById('mmLabel');
+  if(list)[].forEach.call(list.querySelectorAll('button'),function(b){b.classList.toggle('on',b.dataset.mode===m);});
+  if(lbl)lbl.textContent=m==='write'?'Writing':m==='markdown'?'Markdown':'Reviewing';
+}
+function sealEnterEdit(){
+  if(!isServe||body.classList.contains('editing-on'))return;
+  if(!ONLINE){toast('Disconnected — wait for '+surfaceName()+' to come back, then try again');return;}
+  body.classList.remove('view-md');
+  body.classList.add('editing-on');
+  editSetBlocksEditable(true);
+  editSetLabel('saved');editSyncModeLabel('write');
+}
+function sealExitEdit(){
+  if(!body.classList.contains('editing-on'))return;
+  editCleanupNewSections();
+  body.classList.remove('editing-on');
+  editSetBlocksEditable(false);editRemoveInserters();
+  clearTimeout(editSaveT);
+  if(editDirty)editSaveDoc(true); // final non-deferred save → server auto-commits
+  editSetLabel('saved');editSyncModeLabel('review');
+}
+(function(){
+  var btn=document.getElementById('editDoc');if(!btn||!isServe)return;
+  btn.onclick=function(){if(body.classList.contains('editing-on'))sealExitEdit();else sealEnterEdit();};
+  var d=editDocBody();if(!d)return;
+  d.addEventListener('input',function(e){
+    if(!body.classList.contains('editing-on'))return;
+    var blk=e.target&&e.target.closest?e.target.closest('[data-editable]'):null;if(!blk)return;
+    blk.setAttribute('data-dirty','1');editDirty=true;editScheduleSave();
+  });
+  d.addEventListener('click',function(e){var ad=e.target&&e.target.closest?e.target.closest('.blk-add'):null;if(ad)editInsertSectionAfter(ad);});
+  // undo a just-added section left untouched: on blur out of ALL new blocks, remove
+  // the ones still holding the default placeholder text; keep any the owner wrote in.
+  d.addEventListener('focusout',function(){setTimeout(function(){
+    var af=document.activeElement;
+    if(af&&af.closest&&af.closest('[data-newsec]'))return;
+    editCleanupNewSections();
+  },0);});
+})();
+// flush a pending edit on tab-hide so the last keystrokes aren't lost
+document.addEventListener('visibilitychange',function(){if(document.hidden&&editDirty&&!editSaving){clearTimeout(editSaveT);editSaveDoc(false);}});
+// Shared chrome closer so the three header/substrip menus are mutually exclusive —
+// opening one closes the rest (buttons stopPropagation, so this must be explicit).
+function sealCloseChrome(keep){
+  if(keep!=='mode'){var l=document.getElementById('mmList');if(l)l.hidden=true;var b=document.getElementById('mmBtn');if(b)b.setAttribute('aria-expanded','false');}
+  if(keep!=='more'){var ml=document.getElementById('moreList');if(ml)ml.hidden=true;var mb=document.getElementById('moreBtn');if(mb)mb.setAttribute('aria-expanded','false');}
+  if(keep!=='pal'){var p=document.getElementById('cmdk');if(p)p.hidden=true;}
+}
+document.addEventListener('keydown',function(e){if(e.key==='Escape')sealCloseChrome('');});
+// ---- substrip mode menu: Reviewing / Writing / Markdown (hosted-style) ----
+(function(){
+  const mm=document.getElementById('modeMenu'); if(!mm||!isServe)return;
+  const btnEl=document.getElementById('mmBtn'),list=document.getElementById('mmList'),
+        lbl=document.getElementById('mmLabel'),mdSrc=document.getElementById('mdSrc'),
+        mdCopy=document.getElementById('mdCopy');
+  function openMenu(o){if(o)sealCloseChrome('mode');list.hidden=!o;btnEl.setAttribute('aria-expanded',o?'true':'false');}
+  btnEl.onclick=e=>{e.stopPropagation();openMenu(list.hidden);};
+  document.addEventListener('click',()=>openMenu(false));
+  list.addEventListener('click',e=>e.stopPropagation());
+  function setActive(mode){[].forEach.call(list.querySelectorAll('button'),b=>b.classList.toggle('on',b.dataset.mode===mode));
+    lbl.textContent=mode==='write'?'Writing':mode==='markdown'?'Markdown':'Reviewing';}
+  async function toMarkdown(){
+    try{const j=await(await fetch('/api/rawdoc')).json(); if(!j||!j.ok){toast('Could not load the source');return;} mdSrc.textContent=j.markdown;}
+    catch(e){netFail(e,"the Markdown didn't load.");return;}
+    sealExitEdit();
+    body.classList.add('view-md');setActive('markdown');
+  }
+  [].forEach.call(list.querySelectorAll('button'),b=>{b.onclick=()=>{openMenu(false);const m=b.dataset.mode;
+    if(m==='markdown'){toMarkdown();return;}
+    body.classList.remove('view-md');
+    if(m==='write'){setActive('write');sealEnterEdit();return;}
+    sealExitEdit();setActive('review');
+  };});
+  if(mdCopy)mdCopy.onclick=()=>{if(navigator.clipboard)navigator.clipboard.writeText(mdSrc.textContent).then(()=>toast('Markdown copied'));};
+})();
+
+// ---- ··· More menu + ⌘K command palette ----
+(function(){
+  if(!isServe)return;
+  function copy(t,msg){if(navigator.clipboard)navigator.clipboard.writeText(t).then(()=>toast(msg));else toast(t);}
+  async function copyMd(){try{const j=await(await fetch('/api/rawdoc')).json();if(j&&j.ok)copy(j.markdown,'Markdown copied');}catch(e){netFail(e,"the Markdown didn't copy.");}}
+  // One commit implementation for every entry point (Share dialog, ··· menu, ⌘K):
+  // doCommit owns the wording, so no path can drift back to raw server strings.
+  async function commitPush(){if(!ONLINE){toast('Disconnected — wait for '+surfaceName()+' to come back, then try again');return;}toast('Committing…');await doCommit(true);}
+  const mode=(m)=>()=>{const b=document.querySelector('#mmList button[data-mode="'+m+'"]');if(b){document.getElementById('mmList').hidden=false;b.click();}};
+  // command registry for the palette
+  const cmds=[
+    {cat:'Mode',label:'Reviewing mode',run:mode('review')},
+    {cat:'Mode',label:'Writing mode — edit the document',run:mode('write')},
+    {cat:'Mode',label:'Markdown source',run:mode('markdown')},
+  ];
+  (SEAL.taxonomy||[]).forEach(t=>cmds.push({cat:'Summary',label:'Summary for '+t.label,run:()=>{if(typeof gotoRole==='function')gotoRole(t.label);}}));
+  cmds.push({cat:'Action',label:'Share this review',run:()=>document.getElementById('shareBtn').click()});
+  cmds.push({cat:'Action',label:'Toggle theme',run:()=>document.getElementById('themeBtn').click()});
+  if(SEAL.canCommit)cmds.push({cat:'Action',label:'Commit & push',run:commitPush});
+  cmds.push({cat:'Action',label:'Copy document path',run:()=>copy(SEAL.docPath||'','Path copied')});
+  cmds.push({cat:'Action',label:'Copy Markdown source',run:copyMd});
+  cmds.push({cat:'View',label:'Reload',run:()=>location.reload()});
+  // palette
+  const pal=document.getElementById('cmdk'),inp=document.getElementById('cmdkInput'),listEl=document.getElementById('cmdkList');
+  let sel=0,shown=[];
+  function render(){const term=inp.value.trim().toLowerCase();shown=cmds.filter(c=>c.label.toLowerCase().indexOf(term)>=0);sel=0;
+    listEl.innerHTML=shown.length?shown.map((c,i)=>'<div class="cmdk-item'+(i===0?' sel':'')+'" data-i="'+i+'" role="option">'+escapeText(c.label)+'<span class="ci-cat">'+escapeText(c.cat)+'</span></div>').join(''):'<div class="cmdk-empty">No matching command</div>';}
+  function openPal(){sealCloseChrome('pal');pal.hidden=false;inp.value='';render();inp.focus();}
+  function closePal(){pal.hidden=true;}
+  function exec(i){const c=shown[i];closePal();if(c)setTimeout(c.run,0);}
+  if(inp){
+    inp.addEventListener('input',render);
+    inp.addEventListener('keydown',e=>{
+      if(e.key==='ArrowDown'){e.preventDefault();sel=Math.min(sel+1,shown.length-1);}
+      else if(e.key==='ArrowUp'){e.preventDefault();sel=Math.max(sel-1,0);}
+      else if(e.key==='Enter'){e.preventDefault();exec(sel);return;}
+      else if(e.key==='Escape'){closePal();return;}
+      else return;
+      [].forEach.call(listEl.children,(el,i)=>el.classList.toggle('sel',i===sel));
+      const s=listEl.children[sel];if(s&&s.scrollIntoView)s.scrollIntoView({block:'nearest'});
+    });
+    listEl.addEventListener('click',e=>{const it=e.target.closest('.cmdk-item');if(it)exec(+it.dataset.i);});
+    pal.addEventListener('click',e=>{if(e.target===pal)closePal();});
+    document.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&(e.key==='k'||e.key==='K')){e.preventDefault();pal.hidden?openPal():closePal();}});
+  }
+  // ··· More menu
+  const moreBtn=document.getElementById('moreBtn'),moreList=document.getElementById('moreList');
+  if(moreBtn&&moreList){
+    moreBtn.onclick=e=>{e.stopPropagation();const o=moreList.hidden;if(o)sealCloseChrome('more');moreList.hidden=!o;moreBtn.setAttribute('aria-expanded',o?'true':'false');};
+    document.addEventListener('click',()=>{moreList.hidden=true;moreBtn.setAttribute('aria-expanded','false');});
+    moreList.addEventListener('click',e=>{e.stopPropagation();const b=e.target.closest('button[data-act]');if(!b)return;moreList.hidden=true;
+      const a=b.dataset.act;
+      if(a==='cmdk')openPal();
+      else if(a==='copypath')copy(SEAL.docPath||'','Path copied');
+      else if(a==='copymd')copyMd();
+      else if(a==='commit')commitPush();
+      else if(a==='reload')location.reload();
+    });
+  }
+})();
 async function ownerPost(url,payload,msg){
-  if(!ONLINE){toast('Disconnected — reconnect seal serve first');return;}
+  if(!ONLINE){toast('Disconnected — wait for '+surfaceName()+' to come back, then try again');return;}
   try{const j=await(await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)})).json();
     if(j&&j.ok){toast(msg);liveRefresh();}
     else toast('Error: '+((j&&j.error)||'failed'));}
-  catch(e){setOnline(false);toast('Server error: '+e.message);}
+  catch(e){setOnline(false);netFail(e,"that didn't save.");}
 }
 // ---- inline reply composer (serve mode): Reply button reveals a textarea that
 // POSTs to the existing /api/reply; liveRefresh() then re-renders the thread. ----
@@ -2072,6 +2847,8 @@ async function sendReply(btn){
 document.addEventListener('click',e=>{
   const ac=e.target.closest('[data-accept]');if(ac){e.preventDefault();e.stopPropagation();ownerPost('/api/accept',{id:ac.dataset.accept},'Suggestion applied to doc.md');return;}
   const ds=e.target.closest('[data-dismiss]');if(ds){e.preventDefault();e.stopPropagation();ownerPost('/api/dismiss',{id:ds.dataset.dismiss},'Comment dismissed');return;}
+  const cf=e.target.closest('[data-confirm]');if(cf){e.preventDefault();e.stopPropagation();ownerPost('/api/resolve',{id:cf.dataset.confirm},'Confirmed — comment resolved');return;}
+  const ro=e.target.closest('[data-reopen]');if(ro){e.preventDefault();e.stopPropagation();ownerPost('/api/reopen',{id:ro.dataset.reopen},'Comment reopened');return;}
   const rp=e.target.closest('[data-reply]');if(rp){e.preventDefault();e.stopPropagation();openReplyBox(rp);return;}
   const rs=e.target.closest('[data-rsend]');if(rs){e.preventDefault();e.stopPropagation();sendReply(rs);return;}
   const rc=e.target.closest('[data-rcancel]');if(rc){e.preventDefault();e.stopPropagation();const b=rc.closest('.replybox');if(b)b.hidden=true;return;}
@@ -2080,10 +2857,10 @@ document.addEventListener('click',e=>{
 // ---- filename chip: reveal doc.md in the OS file manager (GitHub variant is a plain <a>) ----
 const srcChipEl=document.getElementById('srcChip');
 if(srcChipEl&&srcChipEl.tagName==='BUTTON')srcChipEl.onclick=async()=>{
-  if(SEAL.mode!=='serve'){toast('Run seal serve to open the file from this page');return;}
+  if(SEAL.mode!=='serve'){toast('Available on the live review page only — this is an offline snapshot');return;}
   try{const j=await(await fetch('/api/reveal-doc',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).json();
     toast(j.ok?'Revealed '+(SEAL.srcName||'the file')+' in your file manager':'Could not reveal: '+(j.error||'error'));}
-  catch(e){toast('Error: '+e.message);}
+  catch(e){netFail(e,"the file didn't open.");}
 };
 
 // ---- copy a /sealmd:seal-role command to paste into Claude Code ----
@@ -2099,9 +2876,10 @@ async function doCommit(loud){
   if(cg){cg.disabled=true;cg.textContent='Committing…';}
   try{const j=await(await fetch('/api/commit',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({push:true})})).json();
     if(j.ok){SEAL.dirty=false;
-      if(loud)toast(j.committed?(j.pushed?'Committed & pushed ✓':'Committed ✓ ('+(j.push_error||'no remote — not pushed')+')'):'Nothing to commit');}
-    else if(loud)toast('Error: '+(j.error||'commit failed'));}
-  catch(e){if(loud)toast('Commit error: '+e.message);}
+      if(loud)toast(j.committed?(j.pushed?'Committed & pushed ✓':'Saved on this computer ✓ (not connected to GitHub, so nothing was sent there)'):'Nothing to commit');
+      if(j.committed&&!j.pushed&&j.push_error)console.error(j.push_error);}
+    else if(loud)toast('Commit failed — check the review is still running, then try again.');}
+  catch(e){if(loud)netFail(e,"the commit didn't run.");else console.error(e);}
   if(cg){cg.disabled=false;cg.textContent='Commit & push now';}
 }
 // "Your comments aren't shared yet" nudge — commit & push inline, or dismiss
@@ -2115,7 +2893,7 @@ if(shareNudge){
 }
 // "Add a repo to share" — repo has no remote, so committing wouldn't share anything
 const needRemote=document.getElementById('needRemote');
-if(needRemote)needRemote.onclick=()=>toast('No git remote — commits would stay on this machine. Ask your agent to connect a repo (git remote add origin <url>), or open the review from a cloned repo to share.');
+if(needRemote)needRemote.onclick=()=>toast('This document isn’t connected to GitHub yet, so the review can’t be shared there. Open it from a repo that’s already on GitHub — or a technical teammate can connect one (git remote add origin).');
 // before closing: only nag if there's a REMOTE to push to (otherwise the review
 // is already saved on disk — committing wouldn't share anything). Always beacon
 // the AI console so it knows the browser closed.

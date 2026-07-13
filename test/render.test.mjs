@@ -40,12 +40,26 @@ test('escapeHtml coerces non-strings without throwing', () => {
 // ---------------------------------------------------------------------------
 // renderInline
 // ---------------------------------------------------------------------------
-test('renderInline escapes raw HTML text', () => {
-  const out = renderInline('<b>x</b> & "q"');
-  assert.ok(!out.includes('<b>'));
-  assert.ok(out.includes('&lt;b&gt;'));
+test('renderInline escapes non-whitelisted raw HTML text', () => {
+  const out = renderInline('<script>alert(1)</script> & "q"');
+  assert.ok(!out.includes('<script>'));
+  assert.ok(out.includes('&lt;script&gt;'));
   assert.ok(out.includes('&amp;'));
   assert.ok(out.includes('&quot;'));
+  // attr'd whitelist tag → escaped, not rendered (attrs never survive)
+  assert.ok(!renderInline('<b onclick="x">y</b>').includes('<b onclick'));
+});
+
+test('renderInline renders whitelisted inline HTML (README-style)', () => {
+  assert.ok(renderInline('<b>x</b>').includes('<b>'));
+  assert.match(renderInline('a<br>b'), /a *<br> *b/);
+  const stripped = renderInline('<div align="center">hi</div>');
+  assert.ok(!stripped.includes('div') && stripped.includes('hi'));
+  assert.ok(!renderInline('# &nbsp;x').includes('&amp;nbsp'));
+  assert.match(renderInline('<a href="#install">go</a>'), /<a href="#install"> *go *<\/a>/);
+  // remote <img> stays blocked (offline-safe page)
+  assert.ok(renderInline('<img src="https://x.dev/b.svg" alt="badge">').includes('img-blocked'));
+  assert.ok(!renderInline('<a href="javascript:alert(1)">go</a>').includes('javascript:'));
 });
 
 test('renderInline bold/italic/strikethrough', () => {
@@ -835,4 +849,12 @@ test('static export has no Reply affordance', () => {
   const cmt = [{ id: 'c_1', author: 'ana', body: 'a comment', status: 'open' }];
   const html = renderReviewPage(minimalOpts({ mode: 'static', comments: cmt }));
   assert.ok(!html.includes('data-reply='), 'no Reply button in static export');
+});
+
+test('hubUrl renders a "Documents" back link; absent by default', () => {
+  const withHub = renderReviewPage(minimalOpts({ mode: 'serve', hubUrl: 'http://127.0.0.1:4400/' }));
+  assert.match(withHub, /class="backdocs" href="http:\/\/127\.0\.0\.1:4400\/"/, 'back link points at the hub');
+  assert.match(withHub, />Documents</);
+  const noHub = renderReviewPage(minimalOpts({ mode: 'serve' }));
+  assert.ok(!noHub.includes('class="backdocs"'), 'no back link without a hub');
 });

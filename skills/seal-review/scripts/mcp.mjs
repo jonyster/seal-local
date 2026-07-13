@@ -139,7 +139,7 @@ const TOOLS = [
   },
   {
     name: 'seal_get_feedback',
-    description: 'The OPEN human feedback (comments + suggested edits with proposed_text) on a document, so the agent can revise.',
+    description: 'The OPEN human feedback (comments + suggested edits with proposed_text) on a document, so the agent can revise. Comments already marked addressed are excluded — do not re-fix them.',
     inputSchema: { type: 'object', properties: DOC_PROP, required: ['doc'] },
     run: (a) => feedback(docPath(a)),
   },
@@ -170,16 +170,48 @@ const TOOLS = [
     },
   },
   {
-    name: 'seal_mark_addressed',
-    description: 'Resolve (or reopen) a comment thread the agent has addressed. Archives, never deletes.',
+    name: 'seal_prereview',
+    description: 'Write structured AI pre-review findings for one reviewer role — gaps, undefined terms, unresolved TODOs, contradictions, filtered through that role\'s lens. Replaces the role\'s previous findings; the review page shows them as the Pre-review panel. Max 12 findings; src (a blk-N id from seal_get_blocks) makes a finding click-to-jump.',
     inputSchema: {
       type: 'object',
-      properties: { ...DOC_PROP, comment_id: { type: 'string' }, action: { type: 'string', enum: ['resolve', 'reopen'] } },
+      properties: {
+        ...DOC_PROP,
+        role: { type: 'string', description: 'Reviewer role label, e.g. "Eng Lead"' },
+        findings: {
+          type: 'array',
+          description: 'The findings, most severe first',
+          items: {
+            type: 'object',
+            properties: {
+              severity: { type: 'string', enum: ['blocker', 'warn', 'note'] },
+              title: { type: 'string', description: 'One-line statement of the gap' },
+              detail: { type: 'string', description: 'Why it matters for this role' },
+              src: { type: 'string', description: 'Block id (blk-N) to jump to' },
+            },
+            required: ['severity', 'title'],
+          },
+        },
+      },
+      required: ['doc', 'role', 'findings'],
+    },
+    run: (a) => {
+      if (!a.role || !String(a.role).trim()) throw new Error('missing required param: role');
+      const r = cli(['prereview', '--in', docPath(a), '--role', String(a.role), '--json', JSON.stringify({ findings: a.findings })]);
+      return { ok: r.ok, role: r.role, findings: r.findings };
+    },
+  },
+  {
+    name: 'seal_mark_addressed',
+    description: 'Mark a comment thread addressed after fixing the doc (default) — the human then Confirms (resolves) or Reopens it on the review page. action "resolve" closes it outright; "reopen" reverses. Archives, never deletes.',
+    inputSchema: {
+      type: 'object',
+      properties: { ...DOC_PROP, comment_id: { type: 'string' }, action: { type: 'string', enum: ['addressed', 'resolve', 'reopen'] } },
       required: ['doc', 'comment_id'],
     },
     run: (a) => {
-      const r = cli([a.action === 'reopen' ? 'reopen' : 'resolve', '--in', docPath(a), '--id', a.comment_id]);
-      return { status: a.action === 'reopen' ? 'open' : 'resolved', ok: r.ok };
+      const action = a.action === 'resolve' || a.action === 'reopen' ? a.action : 'address';
+      const r = cli([action, '--in', docPath(a), '--id', a.comment_id]);
+      return { status: action === 'reopen' ? 'open' : action === 'resolve' ? 'resolved' : 'addressed', ok: r.ok };
     },
   },
 ];

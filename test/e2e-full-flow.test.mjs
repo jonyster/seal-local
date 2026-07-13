@@ -98,15 +98,47 @@ function startServer({ cwd, doc, port, env = {} }) {
   return { child, events, ready, stop, waitForEvent, getStderr: () => stderrBuf };
 }
 
+// The readiness gate keys off a stdout serve_started event, not an HTTP probe, so
+// under concurrent `node --test` load (many serves spawning at once) a freshly
+// accepted socket can still reset before the first byte — a transient ECONNRESET,
+// not a real failure. Retry transient network errors a few times so the suite is
+// deterministic. (helper.sealToken is append-only; wrap it here.)
+async function retryNet(fn, tries = 8) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try { return await fn(); }
+    catch (e) {
+      const code = e && (e.cause && e.cause.code || e.code);
+      if (code !== 'ECONNRESET' && code !== 'ECONNREFUSED' && !/fetch failed/.test(String(e && e.message))) throw e;
+      last = e; await delay(60 * (i + 1));
+    }
+  }
+  throw last;
+}
+
+// A fresh serve under concurrent `node --test` load can accept the socket then reset
+// mid-body: readBody resolves {} and the fail-loud mutator throws a missing-field
+// error BEFORE it writes the sidecar (every core* validates first), so the outer catch
+// returns a transient 400 with NOTHING persisted. Re-sending is safe — a 400 whose
+// error is a pre-write validation message never corresponds to a partial write, and a
+// genuinely-invalid request keeps the same 400 so the caller's assertion still fails.
+const PREWRITE_400 = /is required|no comment with id|refusing to write empty markdown|needs an anchor/;
 async function postJSON(port, path, body) {
   const base = `http://127.0.0.1:${port}`;
-  const res = await fetch(base + path, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'x-seal-token': await sealToken(base) },
+  const token = await retryNet(() => sealToken(base));
+  const send = () => fetch(base + path, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-seal-token': token },
     body: JSON.stringify(body || {}),
   });
-  const text = await res.text();
-  let json = null; try { json = JSON.parse(text); } catch {}
-  return { status: res.status, json, text };
+  for (let i = 0; ; i++) {
+    const res = await retryNet(send);
+    const text = await res.text();
+    let json = null; try { json = JSON.parse(text); } catch {}
+    if (res.status === 400 && i < 7 && json && PREWRITE_400.test(String(json.error || ''))) {
+      await delay(60 * (i + 1)); continue;
+    }
+    return { status: res.status, json, text };
+  }
 }
 
 function commentRecords(repo, sidecarName) {
@@ -229,7 +261,7 @@ test('E2E: full review lifecycle across CLI + serve API, push to a local bare re
     srv = startServer({ cwd: repo.dir, doc: docA, port });
     await srv.ready;
 
-    const pageRes = await fetch(`http://127.0.0.1:${port}/`);
+    const pageRes = await retryNet(() => fetch(`http://127.0.0.1:${port}/`));
     assert.equal(pageRes.status, 200);
     assert.match(await pageRes.text(), /Payments Spec/);
 

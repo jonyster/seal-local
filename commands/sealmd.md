@@ -26,7 +26,17 @@ ENGINE (use ONLY this — the sealmd plugin's CLI):
 - Always open the **LIVE local server** (`seal start` / `seal serve`, run as a
   **background task**) and give the user the `http://127.0.0.1:…` URL. **Never**
   produce a static `*.review.html` as the result, and never run `render` as the
-  primary action.
+  primary action. **Exception:** if a SealMD hub is already running on this
+  machine, `seal start` *hands the doc to it* instead of spawning a server —
+  it returns almost instantly with the hub's own URL. Don't launch a background
+  task in that case (there's no server of yours to watch); still give the user
+  the URL. See `SKILL.md`'s "Hub adoption" section for the details — including
+  the **fixed narration sentences** to use: relay `seal start`'s own stderr line
+  verbatim. When it adopted the app that's the "Opened in your SealMD app…" line;
+  when it fell back there are **three** reason-specific lines (no app running /
+  document outside the app's folder / handoff failed) documented word-for-word in
+  `SKILL.md` — quote whichever one the CLI printed, don't paraphrase a new one.
+  And the rule: never say hub/serve/adopt to the user.
 - This is **not** the hosted "seal" skill. Do **not** use any other `seal`
   command/skill that renders a static page or mentions `seal publish` /
   `SEAL_API_TOKEN`. If you can't resolve `${CLAUDE_PLUGIN_ROOT}`, find this
@@ -60,7 +70,8 @@ Only after they pick, call it `DOC`. Existing = `<DOC>.seal.md` exists
 
 Run `seal start DOC` as a **background task**. Give the user the
 `http://127.0.0.1:…` URL. Done — no questions. (If there's no sidecar yet, say so
-and offer `/sealmd new DOC`.)
+and offer `/sealmd new DOC`.) If a hub is already running, `start` adopts it and
+returns immediately with its URL instead — no background task needed then.
 
 ## `new` — set up a review (ask one at a time)
 
@@ -135,6 +146,10 @@ approval happens there, on GitHub. Never open a PR unprompted.
 - It's a background server. When the user types a role on the page it emits a
   `summary_request` — generate it (`seal summary …`) or run `seal pending --in DOC`
   to drain any you missed. The page also gives them a **Copy `/seal-role`** button.
+  **If it's an adopted hub instead** (see above), you won't see that event at
+  all — the hub's page self-generates the role via its own AI key or local
+  `claude` CLI when it can; drain `seal pending --in DOC` if the user asks and
+  it hasn't shown up, and use `/seal-role` when they ask you directly.
 - Advanced (power users): `/seal-review`, `/seal-role`, and the CLI directly —
   `status`, `comment`, `accept`, `dismiss`, `commit --push`, `pr`.
 

@@ -1,6 +1,6 @@
 {
   "name": "sealmd",
-  "version": "0.3.83",
+  "version": "0.3.91",
   "description": "Fully-local, file-based document review (test harness).",
   "private": true,
   "type": "module",

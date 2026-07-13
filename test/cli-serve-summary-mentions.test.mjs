@@ -420,8 +420,11 @@ test('comment with no mentions omits the mentions field on the record', () => {
 
 async function spawnStart(ws, extraArgs) {
   const port = 14000 + Math.floor(Math.random() * 50000);
-  const child = spawn(process.execPath, [SEAL, 'start', '--in', ws.doc, '--port', String(port), ...(extraArgs || [])], {
-    cwd: ws.dir, env: { ...process.env, CI: '1', NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
+  // --no-hub: these tests exercise the self-served path; without it, a REAL
+  // SealMD hub running on this machine's port 4400 could adopt the doc and
+  // hang/skew the assertions. SEAL_NO_OPEN keeps browsers closed on CI-less runs.
+  const child = spawn(process.execPath, [SEAL, 'start', '--in', ws.doc, '--port', String(port), '--no-hub', ...(extraArgs || [])], {
+    cwd: ws.dir, env: { ...process.env, CI: '1', NO_COLOR: '1', SEAL_NO_OPEN: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';
   child.stderr.on('data', (c) => { stderr += c; });
@@ -593,6 +596,40 @@ test('serve: /api/doc overwrites the document (coreSaveDoc); empty markdown is r
       assert.equal(bad.json.ok, false);
       assert.match(String(bad.json.error), /empty markdown/i);
     });
+  } finally { ws.cleanup(); }
+});
+
+test('serve: GET /api/rawdoc returns the raw markdown; serve page ships the in-page editor', async () => {
+  const ws = initWorkspace();
+  try {
+    await withServe(ws, [], async ({ base }) => {
+      const raw = await fetch(base + '/api/rawdoc').then((r) => r.json());
+      assert.equal(raw.ok, true);
+      assert.equal(raw.markdown, ws.read('doc.md'), 'rawdoc matches doc on disk');
+      assert.ok(raw.hash, 'rawdoc reports the content hash');
+
+      const page = await fetch(base + '/').then((r) => r.text());
+      assert.match(page, /id="editDoc"/, 'serve page renders the Edit button');
+      // inline block editor (not a textarea): headings/paragraphs carry data-editable + data-md
+      assert.match(page, /data-editable="1"/, 'serve page renders inline-editable blocks');
+      assert.match(page, /data-md=/, 'blocks carry their source markdown for round-trip');
+
+      // round-trip: fetch raw, edit, save, re-fetch reflects the change
+      const edited = raw.markdown + '\n\nAppended by the editor test.\n';
+      const put = await jpost(base, '/api/doc', { markdown: edited });
+      assert.equal(put.json.ok, true);
+      const again = await fetch(base + '/api/rawdoc').then((r) => r.json());
+      assert.match(again.markdown, /Appended by the editor test/);
+    });
+  } finally { ws.cleanup(); }
+});
+
+test('static export ships NO in-page editor (edit is serve-only)', () => {
+  const ws = initWorkspace();
+  try {
+    runSeal(['render', '--in', ws.doc], { cwd: ws.dir });
+    const html = ws.read('doc.review.html');
+    assert.ok(!/id="editDoc"/.test(html), 'no Edit button in the static export');
   } finally { ws.cleanup(); }
 });
 
